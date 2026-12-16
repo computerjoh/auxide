@@ -40,12 +40,15 @@ elif tool == "nix":
         print(args[2] + ".drv")
     elif args == ["flake", "metadata", "--json"]:
         print(json.dumps({"locked": {"rev": os.environ["GITHUB_SHA"]}}))
+    elif args == ["flake", "archive", "--json", "--no-update-lock-file"]:
+        (root / "archived").touch()
     elif args[:2] == ["path-info", "--json"]:
         print(json.dumps({str(root / "package"): {"closureSize": 123}}))
     else:
         sys.exit("unexpected nix command: " + repr(args))
 elif tool == "sbomnix":
     assert args[:2] == ["--impure", ".#auxide"]
+    assert (root / "archived").exists(), "flake sources unavailable for package metadata"
     assert os.environ["AUXIDE_RELEASE_VERSION"] == "0.1.0"
     for flag, data in [
         ("--cdx", {"bomFormat": "CycloneDX", "specVersion": "1.6"}),

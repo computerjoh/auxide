@@ -54,6 +54,9 @@ cp Cargo.lock flake.lock "${output_directory}/"
 cp --dereference "${image_store_path}" "${output_directory}/auxide-oci.tar.gz"
 
 echo "==> Generating SBOMs"
+# sbomnix evaluates package metadata from the flake's store path. Nix can
+# report that path before copying the source, leaving the SBOM without licenses.
+nix flake archive --json --no-update-lock-file >/dev/null
 sbomnix --impure "${package_installable}" \
   --cdx "${output_directory}/auxide.cdx.json" \
   --spdx "${output_directory}/auxide.spdx.json" \
