@@ -247,7 +247,7 @@ impl AudioPipeline {
 
     /// Reads the first `wanted` bytes of a track, through the real media path.
     ///
-    /// The daily probe checks that `YouTube` still answers questions about a
+    /// The source probe checks that `YouTube` still answers questions about a
     /// track — its title, its length, what a playlist holds. Answering those is
     /// not the same as handing the track over, and the difference is not
     /// academic: through the whole outage that stopped every song a minute in,

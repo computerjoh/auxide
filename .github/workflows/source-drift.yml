@@ -9,8 +9,9 @@ name: Source drift
 # caused by the change under review.
 on:
   schedule:
-    # Early morning UTC, when nobody is listening to anything.
-    - cron: "17 5 * * *"
+    # Check main ahead of Monday's release without gating publication.
+    - cron: "17 8 * * 5"
+      timezone: America/Chicago
   workflow_dispatch:
 
 permissions:
@@ -62,8 +63,8 @@ jobs:
       - name: Cache the Auxide package
         uses: ./.github/actions/cache-auxide
 
-      # Probe the same wrapped release binary that is shipped. A warm cache
-      # eliminates the daily Cargo build; a miss still builds the exact source.
+      # Use the packaged binary with the same runtime dependencies as a release.
+      # A warm cache saves a Cargo build.
       # Keep build failures separate from the extraction-drift issue condition.
       - name: Build and retain the packaged probe
         run: nix build --out-link "${RUNNER_TEMP}/auxide-cache-root" .#auxide
@@ -84,8 +85,7 @@ jobs:
           AUXIDE_BIN: ${{ runner.temp }}/auxide-cache-root/bin/auxide
         run: ./scripts/source-check.sh
 
-      # One open issue at a time. A daily job that filed a new one every morning
-      # would bury the first report, which is the one with the useful timestamp.
+      # Scheduled runs and manual retries share one open issue per incident.
       - name: Report drift, if nothing already has
         if: failure() && steps.probe.outcome == 'failure'
         env:
@@ -100,18 +100,18 @@ jobs:
           gh issue create \
             --title "YouTube extraction has drifted" \
             --label source-drift \
-            --body "The daily probes stopped answering, so something about YouTube extraction has moved.
+            --body "One or more YouTube checks failed. Start with the first failed check in the run log.
 
           This is expected to happen periodically and independently of anything in this repository — ADR 0001 says so.
 
           **Which probe failed narrows it a long way.** \`inspect\`, \`search\`, or \`playlist\` means the answers about a track changed shape: yt-dlp usually needs updating, or the fields \`ENTRY_TEMPLATE\` names have moved.
 
-          \`fetch\` means the answers are fine and YouTube will no longer hand the track over. That is the failure that sounds like music stopping a minute in rather than like anything being broken, and it is almost always the proof-of-origin token: either the provider is not answering, or \`youtube.player_clients\` names a client YouTube has since tightened and a different one is needed. Metadata probes cannot see it, which is why this one exists.
+          If \`fetch\` fails with HTTP 403 on the first byte range, check the pinned yt-dlp version and any pending nixpkgs update. A stale extractor can still return valid metadata. If playback stops after the first megabyte, check the proof-of-origin token provider and \`youtube.player_clients\`.
 
           \`decode\` resolves the selected video again and parses and decodes a short audio sample. If \`fetch\` passed, inspect the decoder's error for a container or codec failure; the second resolution or network request can also fail independently. Receiving bytes alone does not establish that the track is playable.
 
           Run: ${RUN_URL}
 
-          Reproduce locally with \`nix develop --command ./scripts/source-check.sh\`.
+          Check a fix with **Run workflow** on the branch containing it. To reproduce locally, start the token provider and run \`nix develop --command ./scripts/source-check.sh\`.
 
           Close this once the probes pass again; the workflow will file a fresh one if it happens later."

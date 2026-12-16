@@ -79,10 +79,22 @@ nix develop
 nix flake check --print-build-logs
 ```
 
-`./scripts/source-check.sh` is deliberately not among them. It asks YouTube for
-real answers, which is what makes it able to notice extraction breaking and what
-makes it the wrong thing to gate a merge on. CI runs it daily instead, and files
-an issue when it stops answering.
+### Nix updates and YouTube checks
+
+Dependabot checks the inputs in `flake.lock` on Wednesdays at 9 a.m. Central.
+Merging a `nixpkgs` update refreshes the package set that supplies yt-dlp, Deno,
+and FFmpeg. The token provider image and its Python plugin have separate pins in
+`flake.nix` and still need to be updated together by hand.
+
+[Source drift](https://github.com/joshcazalas/auxide/actions/workflows/source-drift.yml)
+runs `./scripts/source-check.sh` on `main` every Friday at 8:17 a.m. Central.
+It checks YouTube search, track metadata, playlists, audio delivery, and decoding.
+Failures open one `source-drift` issue per incident. This live check runs independently
+of merge and release checks.
+
+If YouTube changes before the next dependency PR, run `nix flake update nixpkgs`
+on a branch and review the lock diff. Use **Run workflow** on that branch to
+test the fix. Close the issue once the check passes on `main`.
 
 `config.example.toml` documents every MVP setting. A local `config.toml`, tokens, build outputs,
 and release bundles are ignored by Git. These checks do not need a Discord token; only command

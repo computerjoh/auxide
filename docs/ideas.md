@@ -175,7 +175,6 @@ still playing reliably are updating yt-dlp on a roughly twelve-hour cycle. A
 homelab on a residential connection has the IP profile hosted bots pay proxy
 vendors to imitate, which is the good half. The pinned extractor is the exposed
 half, and it is a deliberate reproducibility choice in direct tension with that
-cadence. `source-check.sh` running daily in CI is the right sensor, but a sensor
-reports a break rather than repairing it — so the thing worth deciding before it
-happens is what the response is: a fast path to bump the input, or a state
-Auxide can report to a channel instead of failing one track at a time.
+cadence. [Weekly dependency updates and live checks](../README.md#nix-updates-and-youtube-checks)
+give maintainers a way to detect a break and test a newer extractor. Auxide
+could also report a source outage to a channel instead of failing one track at a time.

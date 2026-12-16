@@ -205,7 +205,7 @@ async fn main() -> Result<()> {
 ///
 /// Standard output belongs to whichever subcommand is running. Three of them —
 /// `youtube-inspect`, `youtube-search`, and `youtube-playlist` — print
-/// tab-separated records for a script to read, and the daily probe in
+/// tab-separated records for a script to read, and the probe in
 /// `scripts/source-check.sh` reads exactly that. Sharing the stream with the
 /// log put a line of JSON where the first track should have been, and the probe
 /// dutifully reported that `YouTube` had changed the shape of its answers.
