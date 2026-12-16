@@ -36,7 +36,7 @@ package_installable=".#auxide"
 image_installable=".#oci-image"
 
 echo "==> Building exact Nix outputs"
-# Only these evaluations read AUXIDE_RELEASE_VERSION. Keep the checkout clean.
+# Pass the tag to Nix for the build and SBOM without editing tracked files.
 package_store_path="$(nix build --impure --no-link --print-out-paths "${package_installable}")"
 if [[ "$("${package_store_path}/bin/auxide" --version)" != "auxide ${AUXIDE_RELEASE_VERSION}" ]]; then
   echo "Built binary does not match ${release_tag}." >&2
@@ -54,7 +54,7 @@ cp Cargo.lock flake.lock "${output_directory}/"
 cp --dereference "${image_store_path}" "${output_directory}/auxide-oci.tar.gz"
 
 echo "==> Generating SBOMs"
-sbomnix "${package_store_path}" \
+sbomnix --impure "${package_installable}" \
   --cdx "${output_directory}/auxide.cdx.json" \
   --spdx "${output_directory}/auxide.spdx.json" \
   --csv "${output_directory}/auxide.csv"

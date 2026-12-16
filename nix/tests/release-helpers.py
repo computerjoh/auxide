@@ -45,7 +45,8 @@ elif tool == "nix":
     else:
         sys.exit("unexpected nix command: " + repr(args))
 elif tool == "sbomnix":
-    assert args[0] == str(root / "package")
+    assert args[:2] == ["--impure", ".#auxide"]
+    assert os.environ["AUXIDE_RELEASE_VERSION"] == "0.1.0"
     for flag, data in [
         ("--cdx", {"bomFormat": "CycloneDX", "specVersion": "1.6"}),
         ("--spdx", {"spdxVersion": "SPDX-2.3"}),
