@@ -50,7 +50,13 @@ echo "==> Recording the flake, lockfile, image, and closure metadata"
 nix flake metadata --json >"${output_directory}/flake-metadata.json"
 nix path-info --json --json-format 1 --recursive --closure-size "${package_store_path}" \
   >"${output_directory}/auxide-closure.json"
-cp Cargo.lock flake.lock "${output_directory}/"
+cp Cargo.lock flake.lock config.example.toml "${output_directory}/"
+compose="$(<compose.yaml)"
+if [[ "${compose}" != *:v0.0.0-dev* ]]; then
+  echo "Missing development image tag in compose.yaml." >&2
+  exit 1
+fi
+printf '%s\n' "${compose//:v0.0.0-dev/:${release_tag}}" >"${output_directory}/compose.yaml"
 cp --dereference "${image_store_path}" "${output_directory}/auxide-oci.tar.gz"
 
 echo "==> Generating SBOMs"
@@ -101,6 +107,12 @@ cat >"${output_directory}/RELEASE_NOTES.md" <<EOF
 # ${release_tag}
 
 ${RELEASE_CHANGES:-}
+
+## Docker Compose
+
+Download [compose.yaml](https://github.com/joshcazalas/auxide/releases/download/${release_tag}/compose.yaml)
+and follow the [installation and upgrade guide](https://github.com/joshcazalas/auxide/blob/${release_tag}/docs/docker-compose.md).
+For a new install, also download [config.example.toml](https://github.com/joshcazalas/auxide/releases/download/${release_tag}/config.example.toml).
 
 ## Build and verification
 

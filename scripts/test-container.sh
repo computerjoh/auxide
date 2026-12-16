@@ -8,9 +8,13 @@ if [[ $# != 1 ]]; then
 fi
 
 test_directory="$(mktemp -d)"
-test_name="auxide-ci-$(basename "${test_directory}")"
+test_name="auxide-ci-${test_directory##*.}"
 test_image="auxide-ci:$(basename "${test_directory}")"
+compose=(docker compose -p "${test_name,,}" -f "${test_directory}/compose.yaml" -f "${test_directory}/offline.yaml")
 cleanup() {
+  if [[ -f "${test_directory}/offline.yaml" ]]; then
+    "${compose[@]}" down --timeout 5 --remove-orphans >/dev/null 2>&1 || true
+  fi
   docker rm --force "${test_name}" >/dev/null 2>&1 || true
   docker image rm "${test_image}" >/dev/null 2>&1 || true
   rm -rf "${test_directory}"
@@ -66,3 +70,30 @@ expect_failure 'failed to load /run/auxide/config.toml' --mount "type=bind,src=$
   "${test_image}" --config /run/auxide/config.toml check-config
 
 echo "Container startup, user, certificates, and configuration checks passed."
+
+# Exercise the same setup as a new install. The bot shares the provider's
+# loopback interface, so neither service needs external network access.
+export AUXIDE_IMAGE="${test_image}"
+cp compose.yaml "${test_directory}/"
+cp config.example.toml "${config}"
+mkdir -m 700 "${test_directory}/secrets"
+printf 'test-only-fake\n' > "${test_directory}/secrets/discord.token"
+chmod 644 "${config}" "${test_directory}/secrets/discord.token"
+cat > "${test_directory}/offline.yaml" <<'YAML'
+services:
+  provider:
+    network_mode: none
+YAML
+"${compose[@]}" config --quiet
+timeout 60 "${compose[@]}" run --rm --pull never auxide check-config
+timeout 30 "${compose[@]}" run --rm --pull never --entrypoint /bin/node auxide -e "
+  const token = require('fs').readFileSync('/run/credentials/auxide.service/discord-token', 'utf8');
+  if (token.trim() !== 'test-only-fake') process.exit(1);
+  fetch('http://127.0.0.1:4416/ping').then(r => process.exit(r.ok ? 0 : 1));
+"
+"${compose[@]}" exec -T provider /bin/node -e "
+  const fs = require('fs');
+  if (fs.existsSync('/run/credentials/auxide.service/discord-token') ||
+      fs.existsSync('/run/auxide/config.toml')) process.exit(1);
+"
+echo "Compose configuration, provider health, and token isolation checks passed."

@@ -5,12 +5,12 @@ vulnerability privately through GitHub's **Report a vulnerability** feature rath
 issue. Do not include a real Discord token, private media URL, server log containing credentials,
 or exploit against infrastructure you do not own.
 
-Only the newest release and current `main` branch receive security fixes. A compromised Discord
-token should be reset immediately in the Discord Developer Portal and replaced with
-`auxide-credential rotate`; removing it from the latest commit is not sufficient if it entered
-Git history.
+Only the newest release and current `main` branch receive security fixes. Reset a compromised
+Discord token immediately in the Discord Developer Portal, even if you have removed it from Git.
+Use `auxide-credential rotate` on NixOS. With Docker Compose, [replace the local token file
+and recreate the bot](docs/docker-compose.md#change-the-configuration-or-token).
 
-The supported threat model assumes a trusted NixOS administrator, an unprivileged bot service,
-configured Discord allowlists, no public observability port, and public unauthenticated YouTube
-sources. Cookies, Google/Spotify accounts, DRM-protected sources, and arbitrary executables are not
-supported inputs.
+The supported threat model assumes trusted host and Docker administrators, an unprivileged bot,
+private Discord installation or an explicit server allowlist, no public observability port, and
+public unauthenticated YouTube sources. Cookies, Google/Spotify accounts, DRM-protected sources,
+and arbitrary executables are not supported inputs.

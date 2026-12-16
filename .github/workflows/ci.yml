@@ -124,7 +124,7 @@ jobs:
           ./scripts/build-ci-check-group.sh container
           nix build --out-link "${RUNNER_TEMP}/auxide-cache-root" .#auxide
 
-      - name: Test container startup with networking disabled
+      - name: Test container startup and Compose with networking disabled
         run: |
           image="$(nix build --no-link --print-out-paths .#oci-image)"
           nix develop .#container-test --command ./scripts/test-container.sh "${image}"

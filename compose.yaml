@@ -1,0 +1,53 @@
+# Release downloads pin both services to the same published image. From a
+# checkout, load the local OCI archive or set AUXIDE_IMAGE to a release tag.
+x-runtime: &runtime
+  image: ${AUXIDE_IMAGE:-ghcr.io/joshcazalas/auxide:v0.0.0-dev}
+  restart: unless-stopped
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /tmp:mode=1777,nosuid,nodev,size=128m
+
+services:
+  provider:
+    <<: *runtime
+    entrypoint: ["/bin/bgutil-ytdlp-pot-provider"]
+    command: ["--host", "127.0.0.1", "--port", "4416"]
+    # The upstream server prints generated tokens to stdout.
+    logging:
+      driver: none
+    healthcheck:
+      test: ["CMD", "/bin/node", "-e", "fetch('http://127.0.0.1:4416/ping').then(r => process.exit(r.ok ? 0 : 1))"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  auxide:
+    <<: *runtime
+    # Share loopback so the provider and metrics stay private. Only the bot
+    # receives the Discord token and configuration.
+    network_mode: service:provider
+    depends_on:
+      provider:
+        condition: service_healthy
+    stop_grace_period: 30s
+    environment:
+      AUXIDE_CONFIG: /run/auxide/config.toml
+      HOME: /tmp
+    configs:
+      - source: config
+        target: /run/auxide/config.toml
+    secrets:
+      - source: discord-token
+        target: /run/credentials/auxide.service/discord-token
+
+configs:
+  config:
+    file: ./config.toml
+
+secrets:
+  discord-token:
+    file: ./secrets/discord.token
