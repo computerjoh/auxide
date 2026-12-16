@@ -41,13 +41,15 @@ identifiers, not credentials.
 Add Auxide as a flake input and import its module in the homeserver configuration:
 
 ```nix
-inputs.auxide = {
-  url = "github:joshcazalas/auxide";
-  inputs.nixpkgs.follows = "nixpkgs";
-};
+inputs.auxide.url = "github:joshcazalas/auxide";
 
 modules = [ inputs.auxide.nixosModules.default ];
 ```
+
+The example uses Auxide's own pinned nixpkgs so the provider and yt-dlp match
+the versions tested in CI. If you set `inputs.auxide.inputs.nixpkgs.follows = "nixpkgs"`,
+your host selects those versions and must provide `python3Packages.bgutil-ytdlp-pot-provider`
+with the native server and its `--host` option.
 
 Enable it when you are ready to provision the two local runtime files from the next section:
 
@@ -65,45 +67,42 @@ so the dying `/srv` disk is not involved. A future NAS source can be mounted rea
 
 ### The proof-of-origin token provider
 
-Enabling Auxide also starts a small container beside it, bound to `127.0.0.1:4416`. This is not
-optional in practice. YouTube hands almost any client the first megabyte of a track and refuses
-the rest; without a token to present, a song stops about a minute in, the journal fills with
-`403 Forbidden` on media chunks, and the channel is told nothing. A megabyte is roughly a minute
-of Opus, so short clips play to the end and everything else does not — which is what makes the
-failure look intermittent rather than total.
+Auxide starts `auxide-pot-provider.service` alongside the bot. Its HTTP server
+listens only on `127.0.0.1:4416` and runs under a separate, unprivileged systemd
+identity. The yt-dlp plugin asks it for tokens needed for YouTube audio delivery.
+Both come from one nixpkgs package. No container runtime is needed for the provider.
 
-It needs a container backend. `virtualisation.oci-containers.backend` defaults to `podman`; set
-it to `docker` if that is what the host already runs.
+The defaults work with `config.example.toml`.
 
 ```nix
 services.auxide.poTokenProvider = {
-  enable = true;          # the default
-  port = 4416;            # loopback only, never published
+  enable = true;
+  port = 4416;
 };
 ```
 
-Two settings in Auxide's own configuration pair with it, and **neither works alone** — see
-`youtube.player_clients` and `youtube.po_token_base_url` in `config.example.toml`. Both have
-working defaults, so an existing configuration file needs no edit.
+If you change the port, update `youtube.po_token_base_url` in Auxide's TOML to match.
+To run your own provider, set `services.auxide.poTokenProvider.enable = false` and
+point that URL at your server. Auxide can still start and respond to commands
+during a provider outage.
 
-When tracks start stopping partway again, this pairing is the first thing to check, and
-`youtube.player_clients` is the setting to change. YouTube decides per client what it will serve
-and what it demands first; when it tightens the one named here, naming a different one and
-restarting is the repair. Confirm what yt-dlp is doing before changing anything else:
+**Upgrading from the container.** The default setup needs no configuration change.
+Remove any explicit `services.auxide.poTokenProvider.image` and `imageFile` settings.
+The module reports a migration error if either is still set. The flake's
+`pot-provider-image` output has been replaced by the `pot-provider` executable.
+Update monitoring that referenced the Docker or Podman unit to watch
+`auxide-pot-provider.service`.
 
-```bash
-yt-dlp -v --js-runtimes deno --skip-download -- VIDEO_ID 2>&1 | grep -i 'pot\]'
+To check the service after a switch, use the configured port.
+
+```console
+systemctl status auxide-pot-provider.service
+curl -fsS http://127.0.0.1:4416/ping
 ```
 
-`PO Token Providers: none` means the plugin is not being found. `PO Token Providers:
-bgutil:http-…` means it is, and the next suspect is the provider itself:
-
-```bash
-curl -s http://127.0.0.1:4416/ping
-```
-
-These lines are `[debug]`, so they appear only under `-v`. Their absence without that flag says
-nothing at all — a point that cost a full afternoon of misdiagnosis once already.
+The health endpoint reports the server version and uptime. For a playback
+failure, also check the [Source drift workflow](../README.md#nix-updates-and-youtube-checks).
+A working provider can still be paired with an outdated extractor.
 
 ## 3. Create persistent server-local state
 

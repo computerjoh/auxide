@@ -20,71 +20,12 @@
       perSystem =
         { pkgs, ... }:
         let
-          # Lets yt-dlp ask a running provider for a proof-of-origin token.
-          #
-          # Without one, YouTube hands over roughly the first megabyte of a
-          # track and refuses the rest, which reaches a listener as a song that
-          # stops a minute in. This half only knows how to ask; something has to
-          # be listening on services.auxide.poTokenProviderUrl to answer, which
-          # the NixOS module runs as a container beside the bot.
-          #
-          # Keep the plugin paired with the 1.3.1 provider image below. The
-          # updated nixpkgs ships the 2.x plugin and server together. Use the
-          # wheel rather than the sdist because the 1.3.1 sdist is a malformed
-          # tarball — it carries a `../README.md` that tar refuses to extract.
-          bgutil-pot-plugin = pkgs.python3Packages.buildPythonPackage rec {
-            pname = "bgutil-ytdlp-pot-provider";
-            version = "1.3.1";
-            format = "wheel";
-            src = pkgs.fetchPypi {
-              pname = "bgutil_ytdlp_pot_provider";
-              inherit version format;
-              dist = "py3";
-              python = "py3";
-              hash = "sha256-5ish+bLkR51Zr4eokAOHw0iS6Nf9siPyZnSakOC+It4=";
-            };
-            # A yt-dlp plugin rather than an importable library, so there is no
-            # module of its own name to check for.
-            pythonImportsCheck = [ ];
-            doCheck = false;
-          };
-
-          # yt-dlp finds plugins on its own Python path, so the plugin is added
-          # to the interpreter yt-dlp runs under rather than passed by flag.
-          # That keeps the discovery a packaging concern and leaves the bot's
-          # command line to say only what it wants, not where the code lives.
-          yt-dlp-with-pot = pkgs.yt-dlp.overridePythonAttrs (previous: {
-            dependencies = (previous.dependencies or [ ]) ++ [ bgutil-pot-plugin ];
-          });
-
-          # The other half: the provider the plugin above talks to, fetched at
-          # build time rather than pulled during activation.
-          #
-          # `virtualisation.oci-containers` bakes `--pull missing` into the
-          # container's ExecStart, which makes activation depend on Docker Hub
-          # being reachable and on a tag nobody here controls. Neither belongs
-          # in the window where a deployment is switching generations under a
-          # health gate. Fetching here moves the download into the build, where
-          # a deploy already waits for one, and brings the image under the same
-          # pinning as the rest of the closure.
-          #
-          # It also survives a host that prunes. `docker system prune --all`
-          # deletes any image no container is currently using, which is this
-          # one whenever the provider happens to be down; the archive lives in
-          # the store instead, and the container's pre-start reloads it from
-          # there without a network at all.
-          #
-          # Pulled by digest, so the tag below is a label rather than a promise
-          # someone upstream could quietly rewrite. The digest and the tag pin
-          # one release and move together with bgutil-pot-plugin's version.
-          pot-provider-image = pkgs.dockerTools.pullImage {
-            imageName = "docker.io/brainicism/bgutil-ytdlp-pot-provider";
-            imageDigest = "sha256:1aaa43a0ca72dfca6a6d2129a0fb4a23465c25adb1b043f8aff829a20825646b";
-            hash = "sha256-tsOkSFxSdUPxL1xYOOg3YRd4/tv0lgGlNsrqwJmHUdw=";
-            finalImageTag = "1.3.1";
-            os = "linux";
-            arch = "amd64";
-          };
+          # One nixpkgs package supplies the yt-dlp plugin and its HTTP server.
+          pot-provider = pkgs.python3Packages.bgutil-ytdlp-pot-provider;
+          yt-dlp-with-pot = pkgs.python3.withPackages (ps: [
+            ps.yt-dlp
+            pot-provider
+          ]);
 
           runtimePath = pkgs.lib.makeBinPath [
             pkgs.deno
@@ -155,33 +96,27 @@
             ];
           };
 
-          providerContainer =
-            enabledModule.config.virtualisation.oci-containers.containers.auxide-pot-provider;
-          providerUnit =
-            enabledModule.config.systemd.services."${enabledModule.config.virtualisation.oci-containers.backend}-auxide-pot-provider";
+          services = enabledModule.config.systemd.services;
+          providerUnit = services.auxide-pot-provider;
+          externalProvider = enabledModule.extendModules {
+            modules = [ { services.auxide.poTokenProvider.enable = false; } ];
+          };
 
-          module-evaluation = pkgs.runCommand "auxide-nixos-module-evaluation" { } ''
-            test ${pkgs.lib.escapeShellArg enabledModule.config.systemd.services.auxide.serviceConfig.User} = auxide
-            test ${pkgs.lib.escapeShellArg enabledModule.config.systemd.services.auxide.serviceConfig.Group} = auxide
-
-            # Activation must not depend on a registry being reachable, which
-            # is what `--pull missing` would leave it doing. Both halves are
-            # asserted as plain strings so the check keeps proving that without
-            # CI having to realise the 300 MB archive it asserts about.
-            test ${pkgs.lib.escapeShellArg providerContainer.pull} = never
-            test ${pkgs.lib.escapeShellArg (pkgs.lib.boolToString (providerContainer.imageFile != null))} = true
-
-            # The provider once gave up permanently on a port that was busy,
-            # because the generated unit spends the default start limit in
-            # three seconds. These three keep the runway, and keep it finite:
-            # a unit retrying forever never reaches the `failed` state the
-            # homeserver alerts on.
-            test ${pkgs.lib.escapeShellArg providerUnit.serviceConfig.RestartSec} = 5s
-            test ${pkgs.lib.escapeShellArg (toString providerUnit.startLimitBurst)} = 10
-            test ${pkgs.lib.escapeShellArg (toString providerUnit.startLimitIntervalSec)} = 120
-
-            touch "$out"
-          '';
+          module-evaluation =
+            assert services.auxide.serviceConfig.User == "auxide";
+            assert services.auxide.serviceConfig.Group == "auxide";
+            assert
+              providerUnit.serviceConfig.ExecStart
+              == "${pkgs.lib.getExe pot-provider} --host 127.0.0.1 --port 4416";
+            assert providerUnit.serviceConfig.RestartSec == "5s";
+            assert providerUnit.startLimitBurst == 10;
+            assert providerUnit.startLimitIntervalSec == 120;
+            assert builtins.elem "auxide-pot-provider.service" services.auxide.wants;
+            assert builtins.elem "auxide-pot-provider.service" services.auxide.after;
+            assert !(externalProvider.config.systemd.services ? auxide-pot-provider);
+            assert
+              !(builtins.elem "auxide-pot-provider.service" externalProvider.config.systemd.services.auxide.wants);
+            pkgs.runCommand "auxide-nixos-module-evaluation" { } "touch $out";
 
           credential-helper = pkgs.writeShellApplication {
             name = "auxide-credential";
@@ -248,7 +183,7 @@
               credential-helper
               auxide
               oci-image
-              pot-provider-image
+              pot-provider
               ;
           };
 

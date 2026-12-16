@@ -30,18 +30,6 @@ jobs:
       contents: read
       issues: write
 
-    # YouTube serves roughly the first megabyte of a track to a client that
-    # cannot present a proof-of-origin token, and refuses the rest. A probe
-    # without one would answer every metadata question correctly and then fail
-    # to fetch — reporting drift that is only this workflow's own configuration.
-    # So it runs the provider the bot runs, on the loopback address the default
-    # configuration already points at.
-    services:
-      pot-provider:
-        image: brainicism/bgutil-ytdlp-pot-provider:1.3.1
-        ports:
-          - 4416:4416
-
     steps:
       - name: Check out the source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,8 +54,10 @@ jobs:
       # Use the packaged binary with the same runtime dependencies as a release.
       # A warm cache saves a Cargo build.
       # Keep build failures separate from the extraction-drift issue condition.
-      - name: Build and retain the packaged probe
-        run: nix build --out-link "${RUNNER_TEMP}/auxide-cache-root" .#auxide
+      - name: Build the packaged probe and its matching token provider
+        run: |
+          nix build --out-link "${RUNNER_TEMP}/auxide-cache-root" .#auxide
+          nix build --out-link "${RUNNER_TEMP}/auxide-pot-provider" .#pot-provider
 
       # The probes never read this — only the Discord commands load the token —
       # but configuration is parsed and validated before any subcommand runs.
@@ -88,7 +78,19 @@ jobs:
         env:
           AUXIDE_CONFIG: probe-config.toml
           AUXIDE_BIN: ${{ runner.temp }}/auxide-cache-root/bin/auxide
-        run: ./scripts/source-check.sh
+        run: |
+          # The provider prints generated tokens on stdout. Keep only stderr.
+          "${RUNNER_TEMP}/auxide-pot-provider/bin/bgutil-ytdlp-pot-provider" \
+            --host 127.0.0.1 --port 4416 >/dev/null &
+          provider_pid=$!
+          trap 'kill "$provider_pid" 2>/dev/null || true' EXIT
+          if ! curl --fail --silent --retry-connrefused --retry 10 --retry-delay 1 \
+            --max-time 3 --write-out '\n' http://127.0.0.1:4416/ping; then
+            echo "Token provider did not become ready on 127.0.0.1:4416" >&2
+            exit 1
+          fi
+          kill -0 "$provider_pid"
+          ./scripts/source-check.sh
 
       # Scheduled runs and manual retries share one open issue per incident.
       - name: Report drift, if nothing already has
@@ -117,6 +119,6 @@ jobs:
 
           Run: ${RUN_URL}
 
-          Check a fix with **Run workflow** on the branch containing it. To reproduce locally, start the token provider and run \`nix develop --command ./scripts/source-check.sh\`.
+          Check a fix with **Run workflow** on the branch containing it. To reproduce locally, run \`nix run .#pot-provider -- --host 127.0.0.1 >/dev/null\` in one terminal and \`nix develop --command ./scripts/source-check.sh\` in another.
 
           Close this once the probes pass again; the workflow will file a fresh one if it happens later."
