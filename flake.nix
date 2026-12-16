@@ -135,7 +135,11 @@
               pkgs.cacert
             ];
             extraCommands = ''
-              mkdir -p tmp run/auxide
+              # Give Compose stable paths to the bundled provider and its
+              # Node runtime without exposing version-specific store paths.
+              mkdir -p bin tmp run/auxide
+              ln -s ${pkgs.lib.getExe pot-provider} bin/bgutil-ytdlp-pot-provider
+              ln -s ${pkgs.lib.getExe pkgs.nodejs} bin/node
               chmod 1777 tmp
               chmod 0755 run run/auxide
             '';
@@ -172,7 +176,7 @@
               ''
                 python3 ${./nix/tests/release-helpers.py} \
                   ${./scripts/build-release-artifacts.sh} ${./scripts/stage-release.sh} \
-                  ${./scripts/release-base.sh}
+                  ${./scripts/release-base.sh} ${./compose.yaml} ${./config.example.toml}
                 touch "$out"
               '';
         in

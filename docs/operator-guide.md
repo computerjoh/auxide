@@ -1,30 +1,29 @@
 # Auxide operator guide
 
-This guide separates durable server setup from the final Discord voice test. Running a NixOS
-release never writes or rotates Auxide's local configuration or Discord token.
+This guide covers NixOS. For other x86-64 Linux hosts, follow the
+[Docker Compose guide](docker-compose.md). Both use the Discord application setup below.
 
 ## 1. Finish the Discord application
 
-Open the application in the [Discord Developer Portal](https://discord.com/developers/applications),
-then:
+Create a dedicated application in the [Discord Developer Portal](https://discord.com/developers/applications).
+Auxide replaces the application's global slash commands during registration.
 
 1. On **Bot**, create the bot user if the portal still offers that button. Under **Token**, choose
    **Reset Token**, confirm, and copy the newly displayed value. Discord does not show an existing
    token again; resetting is the normal way to obtain a replacement.
 2. Leave privileged intents disabled. Auxide uses only the `Guilds` and `Guild Voice States`
    gateway intents.
-3. On **Bot**, turn **Public Bot** off. Auxide serves every server it is installed in, so
-   installation is the authorization boundary and this checkbox is the control that holds it:
-   with it on, anyone could add Auxide and drive it. Auxide refuses to start in that combination
-   rather than let the two settings drift apart, so this is a requirement and not advice.
-4. On **Installation**, enable **Guild Install**. Include the `applications.commands` and `bot`
-   scopes and grant only **View Channels**, **Connect**, and **Speak** in the intended voice
-   channel, plus **Send Messages** in the text channel Auxide should post to.
+3. On **Bot**, turn **Public Bot** off. If Discord requires you to remove the default
+   install link first, set **Installation → Install Link** to **None** and save.
+   With the default `allow_all_guilds = true`, Auxide serves every server you install it in
+   and refuses to register commands or start if anyone else can install it.
+4. On **Installation**, enable **Guild Install**. Use the **OAuth2** URL generator to make an
+   invite with the `applications.commands` and `bot` scopes. Grant **View Channels**,
+   **Connect**, and **Speak** in the intended voice channel, plus **Send Messages** in
+   the text channel Auxide should post to.
 
-   **Send Messages** is the only one of the four that is optional. Replies to commands travel on
-   the interaction's own token and never need it; it covers the messages nobody asked for — a
-   track Auxide had to skip, and why it left a voice channel. Without it those events are visible
-   only in the journal, which is how every version before this one behaved.
+   **Send Messages** is optional. Auxide uses it to announce skipped tracks and explain
+   why it left a voice channel. Without it, these events appear only in the logs.
 5. Use the generated installation link while logged into Discord and select the private test
    server. Do not create a public installation or paste the token into chat, Git, TOML, shell
    history, or the Nix store.

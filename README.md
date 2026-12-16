@@ -1,16 +1,28 @@
 # Auxide
 
-Auxide is a self-hosted Discord music bot for explicitly allowlisted servers. It is written in
-Rust with Serenity for Discord interactions and Songbird for current encrypted voice.
-Its first real source is public, unauthenticated YouTube audio resolved just in time with yt-dlp;
-Spotify is deliberately out of scope.
+Auxide is a self-hosted Discord music bot for private servers. Join a voice channel and use
+`/play` to search YouTube or queue a public video or playlist. Use `/help` to see the controls.
 
-The production path now includes:
+## Get started
+
+Choose one installation method on an x86-64 Linux host. Both include the YouTube token
+provider, use the same configuration, and need only outbound connections.
+
+| Install | What you need |
+| --- | --- |
+| [Docker Compose](docs/docker-compose.md) | Docker with Compose and two files from a [release](https://github.com/joshcazalas/auxide/releases/latest). No Nix or source checkout needed. |
+| [NixOS module](docs/operator-guide.md) | A NixOS flake. The module manages both systemd services and supports encrypted Discord credentials. |
+
+Use a dedicated Discord application with **Public Bot** disabled. By default, Auxide
+serves every server you install it in. You can restrict servers, channels, roles, or users
+in [config.toml](config.example.toml).
+
+## Features
 
 - a `/help` built from the same list Discord is given, so it can never describe a command
   that is not there;
 - vote-to-skip for the current track, and bulk removal of waiting ones by position or requester;
-- a bounded history of what already played, and a queue that survives a restart as a file;
+- a bounded history of what already played, with `/export` and `/import` to save and restore a queue;
 - search suggestions while typing `/play`, answered from memory so a keystroke never waits;
 - channel-visible results for what was queued, skipped, or stopped, with private search
   pickers and private refusals;
@@ -29,9 +41,8 @@ The production path now includes:
 - structured logs and loopback-only liveness, readiness, and Prometheus endpoints;
 - a pinned `x86_64-linux` Nix build, hardened NixOS service, and unprivileged OCI image.
 
-The Go prototype this replaced was deleted once the Rust voice stack played in a private test
-guild; `git log` still has it. See [ADR 0001](docs/adr/0001-rust-serenity-songbird.md) for the
-decision and [the operator guide](docs/operator-guide.md) for setup and deployment.
+Auxide is written in Rust with Serenity for Discord interactions and Songbird for encrypted
+voice. [ADR 0001](docs/adr/0001-rust-serenity-songbird.md) explains the choice of stack.
 
 ## Source policy
 
@@ -59,9 +70,9 @@ The largest version increase in the batch wins.
 
 Release Drafter reads the labels and groups the notes. The workflow tags the exact commit
 it built and publishes the [release bundle](https://github.com/joshcazalas/auxide/releases)
-and matching `ghcr.io/joshcazalas/auxide:vX.Y.Z` image. No version edit or release PR is
-needed. If publication fails after staging, retry the original run so the draft and image
-stay tied to the same commit.
+and matching `ghcr.io/joshcazalas/auxide:vX.Y.Z` image. The release's `compose.yaml` pins
+both services to that image. No version edit or release PR is needed. If publication fails
+after staging, retry the original run so the draft and image stay tied to the same commit.
 
 Cargo and ordinary flake builds report `0.0.0-dev`. To reproduce a versioned package
 from its checked-out tag, set the version for the Nix evaluation, for example
@@ -117,7 +128,7 @@ the audit tool from the project's pinned Nix input:
 nix shell --inputs-from . nixpkgs#cargo-audit --command cargo-audit audit
 ```
 
-Useful offline commands:
+These commands run without Discord. The YouTube commands need network access.
 
 ```console
 cargo run -- --config config.toml check-config
@@ -140,7 +151,8 @@ so concurrent interactions cannot mutate a queue out of order. The actor emits p
 to a supervised voice worker; source resolution lives behind an interface and never owns Discord
 state. There is no database and no durable YouTube cache in the MVP.
 
-At runtime the NixOS service reads two server-local systemd credentials:
+Compose mounts `config.toml` and `secrets/discord.token` read-only into the bot.
+The NixOS service reads two server-local systemd credentials:
 
 - `/var/lib/auxide/config.toml`, a root-owned non-secret configuration that releases never
   overwrite; and

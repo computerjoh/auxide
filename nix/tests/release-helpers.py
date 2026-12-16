@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 
-BUILD_SCRIPT, STAGE_SCRIPT, BASE_SCRIPT = sys.argv[1:4]
+BUILD_SCRIPT, STAGE_SCRIPT, BASE_SCRIPT, COMPOSE, CONFIG = sys.argv[1:6]
 sys.argv[1:] = []
 
 FAKE_TOOL = r'''#!/usr/bin/env python3
@@ -112,6 +112,8 @@ class ReleaseHelpers(unittest.TestCase):
         self.run_command(["git", "init", "-q"])
         for name in ["Cargo.lock", "flake.lock"]:
             (self.repo / name).write_text(name + " fixture\n")
+        shutil.copyfile(COMPOSE, self.repo / "compose.yaml")
+        shutil.copyfile(CONFIG, self.repo / "config.example.toml")
         self.run_command(["git", "add", "."])
         self.run_command(["git", "commit", "-qm", "Fixture"])
         self.env["GITHUB_SHA"] = self.run_command(["git", "rev-parse", "HEAD"]).stdout.strip()
@@ -198,10 +200,16 @@ class ReleaseHelpers(unittest.TestCase):
         self.assertEqual(
             manifest["outputs"]["ociImage"]["derivation"], str(self.root / "image.tar.gz.drv")
         )
-        for name in ["Cargo.lock", "flake.lock"]:
+        for name in ["Cargo.lock", "flake.lock", "config.example.toml"]:
             self.assertEqual(
                 (self.bundle / name).read_bytes(), (self.repo / name).read_bytes()
             )
+        compose = (self.bundle / "compose.yaml").read_text()
+        self.assertIn("ghcr.io/joshcazalas/auxide:v0.1.0}", compose)
+        self.assertNotIn("0.0.0-dev", compose)
+        self.assertIn(
+            "/blob/v0.1.0/docs/docker-compose.md", (self.bundle / "RELEASE_NOTES.md").read_text()
+        )
         self.assertEqual(
             (self.bundle / "auxide-oci.tar.gz").read_bytes(),
             (self.root / "image.tar.gz").read_bytes(),
