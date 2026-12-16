@@ -263,7 +263,7 @@ mod tests {
 
         // Nothing has been searched for, so this answers empty rather than
         // making somebody wait mid-word.
-        assert!(suggestions.for_query("rick astley").await.is_empty());
+        assert_eq!(suggestions.for_query("rick astley").await, []);
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // And the search it started is what the next keystroke reads.
@@ -286,7 +286,7 @@ mod tests {
         let started = Instant::now();
         for length in 3..=12 {
             let query = "abcdefghijkl"[..length].to_owned();
-            assert!(suggestions.for_query(&query).await.is_empty());
+            assert_eq!(suggestions.for_query(&query).await, []);
         }
         assert!(
             started.elapsed() < Duration::from_millis(200),
@@ -310,7 +310,7 @@ mod tests {
         // actually seen, was always the one nothing had searched, so the whole
         // feature read as "No options match your search" no matter what was
         // typed.
-        assert!(suggestions.for_query("ella").await.is_empty());
+        assert_eq!(suggestions.for_query("ella").await, []);
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         for typed in ["ella l", "ella lan", "ella langley"] {

@@ -76,6 +76,11 @@ jobs:
           cat > probe-config.toml <<'TOML'
           [discord]
           token_file = "/dev/null"
+
+          [youtube]
+          # Search resolves five results in one process. Allow a slow runner
+          # to finish so a timeout doesn't mask the delivery and decode checks.
+          resolution_timeout_seconds = 60
           TOML
 
       - name: Run the probes against YouTube

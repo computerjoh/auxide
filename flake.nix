@@ -28,7 +28,8 @@
           # be listening on services.auxide.poTokenProviderUrl to answer, which
           # the NixOS module runs as a container beside the bot.
           #
-          # Not in nixpkgs, so it is built from the published release here. The
+          # Keep the plugin paired with the 1.3.1 provider image below. The
+          # updated nixpkgs ships the 2.x plugin and server together. Use the
           # wheel rather than the sdist because the 1.3.1 sdist is a malformed
           # tarball — it carries a `../README.md` that tar refuses to extract.
           bgutil-pot-plugin = pkgs.python3Packages.buildPythonPackage rec {

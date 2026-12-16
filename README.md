@@ -89,6 +89,8 @@ and FFmpeg. The token provider image and its Python plugin have separate pins in
 [Source drift](https://github.com/joshcazalas/auxide/actions/workflows/source-drift.yml)
 runs `./scripts/source-check.sh` on `main` every Friday at 8:17 a.m. Central.
 It checks YouTube search, track metadata, playlists, audio delivery, and decoding.
+The probe allows 60 seconds per resolver call so a slow five-result search can
+finish. The bot's default remains 20 seconds.
 Failures open one `source-drift` issue per incident. This live check runs independently
 of merge and release checks.
 
