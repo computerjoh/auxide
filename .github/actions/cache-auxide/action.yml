@@ -1,5 +1,5 @@
 name: Cache the Auxide package
-description: Restore and retain the exact Nix package across CI, releases, and source probes
+description: Restore and retain the development Nix package across CI and source probes
 
 runs:
   using: composite

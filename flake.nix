@@ -91,9 +91,18 @@
             yt-dlp-with-pot
           ];
 
+          # Pure flake evaluations see the development version. Only the release
+          # builder supplies the tag version, which becomes a derivation input.
+          releaseVersion = builtins.getEnv "AUXIDE_RELEASE_VERSION";
+          version =
+            if releaseVersion == "" then
+              (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version
+            else
+              releaseVersion;
           auxide = pkgs.rustPlatform.buildRustPackage {
             pname = "auxide";
-            version = "0.1.0";
+            inherit version;
+            env.AUXIDE_RELEASE_VERSION = version;
             # Only Rust build inputs affect this derivation. Editing a workflow,
             # runbook, or NixOS module must not invalidate the release binary.
             # Add any future build scripts/assets here when Cargo consumes them.
@@ -184,7 +193,7 @@
 
           oci-image = pkgs.dockerTools.buildLayeredImage {
             name = "ghcr.io/joshcazalas/auxide";
-            tag = "latest";
+            tag = "v${version}";
             contents = [
               auxide
               pkgs.cacert
@@ -226,7 +235,8 @@
               }
               ''
                 python3 ${./nix/tests/release-helpers.py} \
-                  ${./scripts/build-release-artifacts.sh} ${./scripts/publish-release.sh}
+                  ${./scripts/build-release-artifacts.sh} ${./scripts/stage-release.sh} \
+                  ${./scripts/release-base.sh}
                 touch "$out"
               '';
         in

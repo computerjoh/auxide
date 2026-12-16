@@ -1,0 +1,27 @@
+tag-prefix: v
+tag-template: 'v$RESOLVED_VERSION'
+name-template: 'v$RESOLVED_VERSION'
+change-template: '- $CHANGE_TITLE ($CHANGE_REFERENCE)'
+change-title-escapes: '\<*_`&'
+categories:
+  - title: Breaking changes
+    exclusive: true
+    semver-increment: major
+    when:
+      label: breaking-change
+  - title: Features
+    exclusive: true
+    semver-increment: minor
+    when:
+      label: enhancement
+  - title: Fixes
+    exclusive: true
+    when:
+      label: bug
+  - title: Dependencies
+    when:
+      label: dependencies
+  - title: Other changes
+    semver-increment: patch
+template: |
+  $CHANGES

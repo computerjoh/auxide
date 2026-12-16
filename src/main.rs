@@ -13,7 +13,7 @@ use tracing_subscriber::EnvFilter;
 use url::Url;
 
 #[derive(Debug, Parser)]
-#[command(author, version, about)]
+#[command(author, version = auxide::VERSION, about)]
 struct Cli {
     #[arg(long, env = "AUXIDE_CONFIG", default_value = "config.toml")]
     config: PathBuf,

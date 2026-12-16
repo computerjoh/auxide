@@ -12,6 +12,11 @@ if [[ $# -lt 1 || $# -gt 2 ]]; then
 fi
 
 release_tag="$1"
+if [[ ! "${release_tag}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  echo "Expected a release tag like v0.1.0." >&2
+  exit 2
+fi
+export AUXIDE_RELEASE_VERSION="${release_tag#v}"
 repo_root="$(git rev-parse --show-toplevel)"
 output_directory="${2:-${repo_root}/.release/${release_tag}}"
 
@@ -31,8 +36,13 @@ package_installable=".#auxide"
 image_installable=".#oci-image"
 
 echo "==> Building exact Nix outputs"
-package_store_path="$(nix build --no-link --print-out-paths "${package_installable}")"
-image_store_path="$(nix build --no-link --print-out-paths "${image_installable}")"
+# Only these evaluations read AUXIDE_RELEASE_VERSION. Keep the checkout clean.
+package_store_path="$(nix build --impure --no-link --print-out-paths "${package_installable}")"
+if [[ "$("${package_store_path}/bin/auxide" --version)" != "auxide ${AUXIDE_RELEASE_VERSION}" ]]; then
+  echo "Built binary does not match ${release_tag}." >&2
+  exit 1
+fi
+image_store_path="$(nix build --impure --no-link --print-out-paths "${image_installable}")"
 package_derivation="$(nix path-info --derivation "${package_store_path}")"
 image_derivation="$(nix path-info --derivation "${image_store_path}")"
 
@@ -44,7 +54,7 @@ cp Cargo.lock flake.lock "${output_directory}/"
 cp --dereference "${image_store_path}" "${output_directory}/auxide-oci.tar.gz"
 
 echo "==> Generating SBOMs"
-sbomnix "${package_installable}" \
+sbomnix "${package_store_path}" \
   --cdx "${output_directory}/auxide.cdx.json" \
   --spdx "${output_directory}/auxide.spdx.json" \
   --csv "${output_directory}/auxide.csv"
@@ -87,7 +97,11 @@ jq -n \
 cat >"${output_directory}/RELEASE_NOTES.md" <<EOF
 # ${release_tag}
 
-Immutable Auxide build from commit \`${commit_sha}\`.
+${RELEASE_CHANGES:-}
+
+## Build and verification
+
+Built from commit \`${commit_sha}\`.
 
 The attached bundle contains the unprivileged OCI image, exact Cargo and Nix lockfiles,
 CycloneDX and SPDX SBOMs, Nix closure metadata, and Nix-derived SLSA provenance.

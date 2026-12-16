@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 
-BUILD_SCRIPT, PUBLISH_SCRIPT = sys.argv[1:3]
+BUILD_SCRIPT, STAGE_SCRIPT, BASE_SCRIPT = sys.argv[1:4]
 sys.argv[1:] = []
 
 FAKE_TOOL = r'''#!/usr/bin/env python3
@@ -28,10 +28,13 @@ if os.environ.get("TEST_FAIL") in (tool, operation):
     sys.exit(41)
 
 root = Path(os.environ["TEST_ROOT"])
-if tool == "nix":
-    if args == ["build", "--no-link", "--print-out-paths", ".#auxide"]:
+if tool == "auxide":
+    assert args == ["--version"]
+    print("auxide", os.environ.get("TEST_VERSION", os.environ["AUXIDE_RELEASE_VERSION"]))
+elif tool == "nix":
+    if args == ["build", "--impure", "--no-link", "--print-out-paths", ".#auxide"]:
         print(root / "package")
-    elif args == ["build", "--no-link", "--print-out-paths", ".#oci-image"]:
+    elif args == ["build", "--impure", "--no-link", "--print-out-paths", ".#oci-image"]:
         print(root / "image.tar.gz")
     elif args[:2] == ["path-info", "--derivation"]:
         print(args[2] + ".drv")
@@ -42,7 +45,7 @@ if tool == "nix":
     else:
         sys.exit("unexpected nix command: " + repr(args))
 elif tool == "sbomnix":
-    assert args[0] == ".#auxide"
+    assert args[0] == str(root / "package")
     for flag, data in [
         ("--cdx", {"bomFormat": "CycloneDX", "specVersion": "1.6"}),
         ("--spdx", {"spdxVersion": "SPDX-2.3"}),
@@ -53,14 +56,19 @@ elif tool == "provenance":
     Path(args[args.index("--out") + 1]).write_text(json.dumps({"subject": args[0]}))
 elif tool == "gh":
     assert args[0] == "release"
-    assert args[2] == "auxide-test-release"
+    if args[1:] == ["view", "--json", "tagName", "--jq", ".tagName"]:
+        print(os.environ["TEST_PREVIOUS"])
+        sys.exit(0)
+    assert args[2] == "v0.1.0"
     if args[1] == "view":
         state = os.environ.get("TEST_RELEASE", "missing")
         if state == "missing":
             sys.exit(1)
-        if "--json" in args:
-            print("true" if state == "draft" else "false")
-    elif args[1] not in ["create", "upload", "edit"]:
+        print(json.dumps({
+            "isDraft": state == "draft",
+            "targetCommitish": os.environ.get("TEST_TARGET", os.environ["GITHUB_SHA"]),
+        }))
+    elif args[1] not in ["create", "upload"]:
         sys.exit("unexpected gh command: " + repr(args))
 else:
     sys.exit("unexpected tool: " + tool)
@@ -94,6 +102,8 @@ class ReleaseHelpers(unittest.TestCase):
             "TEST_CALLS": str(self.calls_file),
             "TEST_FAIL": "",
             "TEST_RELEASE": "missing",
+            "TEST_PREVIOUS": "auxide-2026.12.10-gd171774fbf1e",
+            "PREVIOUS_TAG": "auxide-2026.12.10-gd171774fbf1e",
         }
         self.run_command(["git", "init", "-q"])
         for name in ["Cargo.lock", "flake.lock"]:
@@ -101,7 +111,9 @@ class ReleaseHelpers(unittest.TestCase):
         self.run_command(["git", "add", "."])
         self.run_command(["git", "commit", "-qm", "Fixture"])
         self.env["GITHUB_SHA"] = self.run_command(["git", "rev-parse", "HEAD"]).stdout.strip()
-        (self.root / "package").mkdir()
+        binary = self.root / "package" / "bin" / "auxide"
+        binary.parent.mkdir(parents=True)
+        binary.symlink_to(self.bin / "nix")
         (self.root / "image.tar.gz").write_bytes(b"fixture OCI archive\n")
         self.bundle = self.repo / ".release" / "bundle with spaces"
 
@@ -117,12 +129,12 @@ class ReleaseHelpers(unittest.TestCase):
 
     def build(self, success=True):
         return self.run_command(
-            ["bash", BUILD_SCRIPT, "auxide-test-release", str(self.bundle)], success
+            ["bash", BUILD_SCRIPT, "v0.1.0", str(self.bundle)], success
         )
 
-    def publish(self, success=True):
+    def stage(self, success=True):
         return self.run_command(
-            ["bash", PUBLISH_SCRIPT, "auxide-test-release", str(self.bundle)], success
+            ["bash", STAGE_SCRIPT, "v0.1.0", str(self.bundle)], success
         )
 
     def calls(self, tool=None):
@@ -131,11 +143,53 @@ class ReleaseHelpers(unittest.TestCase):
         calls = [json.loads(line) for line in self.calls_file.read_text().splitlines()]
         return [call for call in calls if tool is None or call[0] == tool]
 
+    def test_no_release_for_an_unchanged_or_older_commit(self):
+        self.env["TEST_PREVIOUS"] = "v0.1.0"
+        self.run_command(["git", "commit", "-qm", "Published", "--allow-empty"])
+        self.run_command(["git", "tag", "v0.1.0"])
+        self.assertEqual(self.run_command(["bash", BASE_SCRIPT]).stdout, "")
+        self.run_command(["git", "checkout", "-q", "HEAD^"])
+        self.assertEqual(self.run_command(["bash", BASE_SCRIPT]).stdout, "")
+
+    def test_first_semver_release_compares_with_last_dated_tag(self):
+        previous = "auxide-2026.12.10-gd171774fbf1e"
+        self.env["TEST_PREVIOUS"] = previous
+        self.run_command(["git", "tag", previous])
+        self.run_command(["git", "commit", "-qm", "Switch releases", "--allow-empty"])
+        self.assertEqual(
+            self.run_command(["bash", BASE_SCRIPT]).stdout.splitlines(),
+            ["version=0.1.0", f"previous={previous}"],
+        )
+
+    def test_five_changes_use_one_base_and_defer_version_to_drafter(self):
+        self.env["TEST_PREVIOUS"] = "v0.1.0"
+        self.run_command(["git", "tag", "v0.1.0"])
+        for index in range(5):
+            self.run_command(["git", "commit", "-qm", f"Dependency {index}", "--allow-empty"])
+        self.assertEqual(self.run_command(["bash", BASE_SCRIPT]).stdout, "previous=v0.1.0\n")
+
+    def test_missing_tag_or_failed_lookup_cannot_start_a_release(self):
+        self.env["TEST_PREVIOUS"] = "v0.1.0"
+        self.run_command(["bash", BASE_SCRIPT], success=False)
+        self.env["TEST_FAIL"] = "gh:view"
+        self.run_command(["bash", BASE_SCRIPT], success=False)
+
+    def test_invalid_tag_or_mismatched_binary_cannot_build_a_bundle(self):
+        self.run_command(["bash", BUILD_SCRIPT, "v0.01.0"], success=False)
+        self.assertEqual(self.calls(), [])
+        self.env["TEST_VERSION"] = "0.0.0-dev"
+        self.assertIn("does not match", self.build(success=False).stderr)
+        self.assertFalse((self.bundle / "SHA256SUMS").exists())
+
     def test_bundle_preserves_identity_and_hashes_every_artifact(self):
+        self.env["RELEASE_CHANGES"] = "## Features\n\n- A title with $(exit 1) and `code`"
         self.build()
+        self.assertIn(
+            self.env["RELEASE_CHANGES"], (self.bundle / "RELEASE_NOTES.md").read_text()
+        )
         manifest = json.loads((self.bundle / "manifest.json").read_text())
         self.assertEqual(manifest["source"]["commit"], self.env["GITHUB_SHA"])
-        self.assertEqual(manifest["release"], "auxide-test-release")
+        self.assertEqual(manifest["release"], "v0.1.0")
         self.assertEqual(manifest["outputs"]["package"]["storePath"], str(self.root / "package"))
         self.assertEqual(
             manifest["outputs"]["ociImage"]["derivation"], str(self.root / "image.tar.gz.drv")
@@ -182,31 +236,31 @@ class ReleaseHelpers(unittest.TestCase):
                 self.assertFalse((self.bundle / "SHA256SUMS").exists())
 
     def test_missing_bundle_never_calls_github(self):
-        self.publish(success=False)
+        self.stage(success=False)
         self.assertEqual(self.calls("gh"), [])
 
     def test_missing_or_empty_checksums_never_call_github(self):
         self.bundle.mkdir(parents=True)
-        self.publish(success=False)
+        self.stage(success=False)
         (self.bundle / "SHA256SUMS").write_text("")
-        self.publish(success=False)
+        self.stage(success=False)
         self.assertEqual(self.calls("gh"), [])
 
     def test_changed_and_missing_artifacts_block_publication(self):
         self.build()
         image = self.bundle / "auxide-oci.tar.gz"
         image.write_bytes(b"changed")
-        self.publish(success=False)
+        self.stage(success=False)
         image.unlink()
-        self.publish(success=False)
+        self.stage(success=False)
         self.assertEqual(self.calls("gh"), [])
 
     def test_new_release_is_created_as_draft_with_exact_commit_and_assets(self):
         self.build()
-        self.publish()
+        self.stage()
         calls = self.calls("gh")
-        self.assertEqual([call[2] for call in calls], ["view", "create", "edit"])
-        create = calls[1]
+        self.assertEqual([call[2] for call in calls], ["view", "view", "create"])
+        create = calls[2]
         self.assertIn("--draft", create)
         self.assertEqual(create[create.index("--target") + 1], self.env["GITHUB_SHA"])
         self.assertEqual(
@@ -215,40 +269,55 @@ class ReleaseHelpers(unittest.TestCase):
         self.assertEqual(
             {str(p) for p in self.bundle.iterdir()}, set(create[4:create.index("--draft")])
         )
-        self.assertIn("--draft=false", calls[-1])
 
     def test_draft_retry_replaces_assets_before_publishing(self):
         self.build()
         self.env["TEST_RELEASE"] = "draft"
-        self.publish()
+        self.stage()
         calls = self.calls("gh")
-        self.assertEqual([call[2] for call in calls], ["view", "view", "upload", "edit"])
+        self.assertEqual([call[2] for call in calls], ["view", "view", "upload"])
         self.assertIn("--clobber", calls[2])
 
     def test_published_release_is_not_modified(self):
         self.build()
         self.env["TEST_RELEASE"] = "published"
-        self.publish()
+        self.stage(success=False)
         self.assertEqual([call[2] for call in self.calls("gh")], ["view", "view"])
+
+    def test_draft_for_different_commit_cannot_be_reused(self):
+        self.build()
+        self.env.update(TEST_RELEASE="draft", TEST_TARGET="a" * 40)
+        self.stage(success=False)
+        self.assertEqual([call[2] for call in self.calls("gh")], ["view", "view"])
+
+    def test_existing_tag_blocks_staging_before_registry_upload(self):
+        self.build()
+        self.run_command(["git", "tag", "v0.1.0"])
+        self.stage(success=False)
+        self.assertEqual([call[2] for call in self.calls("gh")], ["view"])
+
+    def test_newer_publication_invalidates_an_old_plan(self):
+        self.build()
+        self.env["TEST_PREVIOUS"] = "v0.2.0"
+        self.stage(success=False)
+        self.assertEqual([call[2] for call in self.calls("gh")], ["view"])
 
     def test_failed_upload_cannot_publish_a_draft(self):
         self.build()
         self.env.update(TEST_RELEASE="draft", TEST_FAIL="gh:upload")
-        self.publish(success=False)
+        self.stage(success=False)
         self.assertNotIn("edit", [call[2] for call in self.calls("gh")])
 
     def test_failed_create_cannot_publish_a_release(self):
         self.build()
         self.env["TEST_FAIL"] = "gh:create"
-        self.publish(success=False)
+        self.stage(success=False)
         self.assertNotIn("edit", [call[2] for call in self.calls("gh")])
 
-    def test_authentication_and_publication_failures_are_reported(self):
+    def test_authentication_failure_is_reported(self):
         self.build()
-        for failure in ["gh", "gh:edit"]:
-            with self.subTest(failure=failure):
-                self.env["TEST_FAIL"] = failure
-                self.assertIn("simulated", self.publish(success=False).stderr)
+        self.env["TEST_FAIL"] = "gh"
+        self.assertIn("simulated", self.stage(success=False).stderr)
 
 
 unittest.main(verbosity=2)
