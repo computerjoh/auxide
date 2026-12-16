@@ -1,5 +1,15 @@
 version: 2
 updates:
+  - package-ecosystem: nix
+    directory: /
+    # Leave time to review flake.lock updates before Friday's Source drift run.
+    schedule:
+      interval: weekly
+      day: wednesday
+      time: "09:00"
+      timezone: America/Chicago
+    open-pull-requests-limit: 5
+
   - package-ecosystem: cargo
     directory: /
     schedule:

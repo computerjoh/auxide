@@ -1,16 +1,13 @@
 //! Standard output belongs to whichever subcommand is running.
 //!
 //! Three subcommands print tab-separated records for a script to read, and
-//! `scripts/source-check.sh` reads exactly that every morning to notice when
+//! `scripts/source-check.sh` reads those records to notice when
 //! `YouTube` changes the shape of its answers. When the log shared that stream,
 //! a line of JSON arrived where the first track should have been and the probe
-//! reported that extraction had drifted. It had not. Working out that the
-//! canary was wrong rather than `YouTube` took a while, and the daily run would
-//! have gone on saying it.
+//! incorrectly reported that extraction had drifted.
 //!
 //! That is a whole-binary property, so this is a whole-binary test: the unit
-//! tests never run `main`, and the probe that would have caught it needs the
-//! network and only runs once a day.
+//! tests never run `main`, and the scheduled probe needs the network.
 
 use std::process::Command;
 

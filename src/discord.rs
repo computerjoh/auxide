@@ -3220,7 +3220,7 @@ idle_timeout_seconds = 900
                 .await
                 .is_err()
         );
-        assert!(voice.actions().is_empty());
+        assert_eq!(voice.actions(), []);
         player.release(Release::Anything).await.unwrap();
         assert!(matches!(start.await, super::StartTrackOutcome::Started));
         assert_eq!(voice.actions(), [played(1, 30)]);
@@ -3322,7 +3322,7 @@ idle_timeout_seconds = 900
                 snapshot.pending.is_empty(),
                 "a failed track must not cycle under repeat all"
             );
-            assert!(session.player.history().await.unwrap().is_empty());
+            assert_eq!(session.player.history().await.unwrap(), []);
             assert_eq!(
                 session.voice.actions()[2..],
                 [VoiceAction::Stopped, played(2, 50)]
@@ -3400,7 +3400,7 @@ idle_timeout_seconds = 900
                 .unwrap();
             let snapshot = session.player.snapshot().await.unwrap();
             assert_eq!(snapshot.current.unwrap().queue_id, item(2).queue_id);
-            assert!(snapshot.pending.is_empty());
+            assert_eq!(snapshot.pending, []);
             session.discord.settle(1).await.unwrap();
             assert_eq!(session.discord.requests().len(), 1);
             session.finish().await;

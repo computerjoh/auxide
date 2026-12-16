@@ -20,7 +20,7 @@ fn the_probe_reaches_source_validation_without_a_discord_token() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
     assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported YouTube host"));
     assert!(!absent_token.exists());
 }

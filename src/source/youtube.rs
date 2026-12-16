@@ -681,7 +681,7 @@ mod tests {
             resolver(300).playable_metadata(&entries),
             Err(SourceError::LiveStream)
         ));
-        assert!(resolver(300).playable_metadata(&[]).unwrap().is_empty());
+        assert_eq!(resolver(300).playable_metadata(&[]).unwrap(), []);
     }
 
     #[test]

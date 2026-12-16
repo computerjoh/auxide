@@ -1648,7 +1648,7 @@ mod tests {
         // The difference from stop, which is the whole point of the command.
         assert_eq!(cleared.transition.snapshot.current, Some(item(1)));
         assert_eq!(cleared.transition.snapshot.voice_channel_id, Some(10));
-        assert!(cleared.transition.snapshot.pending.is_empty());
+        assert_eq!(cleared.transition.snapshot.pending, []);
         assert_eq!(
             cleared.transition.directive,
             PlaybackDirective::None,
@@ -1792,7 +1792,7 @@ mod tests {
         // "everything from here" does not need the queue's length.
         let rest = player.remove_range(1, 99).await.unwrap();
         assert_eq!(rest.removed.len(), 2);
-        assert!(rest.transition.snapshot.pending.is_empty());
+        assert_eq!(rest.transition.snapshot.pending, []);
 
         assert_eq!(
             player.remove_range(1, 2).await,
@@ -1835,7 +1835,7 @@ mod tests {
         // the wrong thing for a test that never listens to it.
         let (player, _transitions, task) =
             spawn_guild_player(7, 200, 256, 1, Duration::from_secs(30), 50);
-        assert!(player.history().await.unwrap().is_empty());
+        assert_eq!(player.history().await.unwrap(), []);
 
         for id in 1..=(HISTORY_LENGTH as u128 + 5) {
             player.enqueue(item(id), 10).await.unwrap();
