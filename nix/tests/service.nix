@@ -25,9 +25,9 @@ pkgs.testers.runNixOSTest {
     services.auxide = {
       enable = true;
       package = serviceProbe;
-      poTokenProvider.enable = false;
+      poTokenProvider.port = 14416;
     };
-    virtualisation.memorySize = 768;
+    virtualisation.memorySize = 1024;
   };
 
   testScript = ''
@@ -35,6 +35,15 @@ pkgs.testers.runNixOSTest {
 
     machine.start()
     machine.wait_for_unit("multi-user.target")
+
+    with subtest("the native provider runs unprivileged on the configured loopback port"):
+        machine.wait_for_unit("auxide-pot-provider.service")
+        machine.wait_until_succeeds("curl -fsS http://127.0.0.1:14416/ping")
+        listeners = machine.succeed("ss -H -lnt 'sport = :14416' | awk '{print $4}'")
+        assert listeners.split() == ["127.0.0.1:14416"], listeners
+        pid = machine.succeed("systemctl show auxide-pot-provider -p MainPID --value").strip()
+        uid = machine.succeed(f"stat -c %u /proc/{int(pid)}").strip()
+        assert uid not in ("0", machine.succeed("id -u auxide").strip())
 
     with subtest("missing credentials prevent startup"):
         machine.wait_until_succeeds(
@@ -64,6 +73,16 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed("stat -c '%U:%G %a' /var/lib/auxide").strip() == "root:root 700"
         machine.fail("su -s /bin/sh nobody -c 'cat /var/lib/auxide/discord-token'")
         machine.fail("su -s /bin/sh nobody -c 'auxide-credential status'")
+
+    with subtest("the provider recovers independently of the bot"):
+        bot_pid = machine.succeed("systemctl show auxide -p MainPID --value")
+        machine.succeed("systemctl kill -s KILL auxide-pot-provider.service")
+        machine.wait_until_succeeds("curl -fsS http://127.0.0.1:14416/ping")
+        assert int(machine.succeed("systemctl show auxide-pot-provider -p NRestarts --value")) >= 1
+        machine.succeed("systemctl stop auxide-pot-provider.service")
+        machine.succeed("systemctl is-active auxide.service")
+        assert machine.succeed("systemctl show auxide -p MainPID --value") == bot_pid
+        machine.succeed("systemctl start auxide-pot-provider.service")
 
     with subtest("a crashed process is restarted"):
         old_pid = machine.succeed("systemctl show auxide.service -p MainPID --value").strip()

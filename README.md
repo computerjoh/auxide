@@ -83,8 +83,10 @@ nix flake check --print-build-logs
 
 Dependabot checks the inputs in `flake.lock` on Wednesdays at 9 a.m. Central.
 Merging a `nixpkgs` update refreshes the package set that supplies yt-dlp, Deno,
-and FFmpeg. The token provider image and its Python plugin have separate pins in
-`flake.nix` and still need to be updated together by hand.
+FFmpeg, and both halves of the YouTube token provider. The yt-dlp plugin and
+native server come from the same nixpkgs package and update together in a
+single nixpkgs PR. See the [NixOS migration notes](docs/operator-guide.md#the-proof-of-origin-token-provider)
+if you previously configured a provider image.
 
 [Source drift](https://github.com/joshcazalas/auxide/actions/workflows/source-drift.yml)
 runs `./scripts/source-check.sh` on `main` every Friday at 8:17 a.m. Central.
@@ -93,6 +95,12 @@ The probe allows 60 seconds per resolver call so a slow five-result search can
 finish. The bot's default remains 20 seconds.
 Failures open one `source-drift` issue per incident. This live check runs independently
 of merge and release checks.
+
+To run the live checks locally, start the provider in one terminal with
+`nix run .#pot-provider -- --host 127.0.0.1 >/dev/null`. In another terminal,
+run `nix develop --command ./scripts/source-check.sh` with a local `config.toml`.
+The redirect keeps generated tokens out of the terminal. Stop the provider
+with Ctrl+C when you finish.
 
 If YouTube changes before the next dependency PR, run `nix flake update nixpkgs`
 on a branch and review the lock diff. Use **Run workflow** on that branch to
