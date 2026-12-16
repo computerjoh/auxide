@@ -35,11 +35,21 @@ if [[ ${#assets[@]} -eq 0 ]]; then
   exit 1
 fi
 
-if gh release view "${release_tag}" >/dev/null 2>&1; then
-  is_draft="$(gh release view "${release_tag}" --json isDraft --jq .isDraft)"
-  if [[ "${is_draft}" != true ]]; then
-    echo "Release ${release_tag} is already published; leaving it immutable."
-    exit 0
+# Re-running just the failed job can reuse an old plan after a newer release.
+latest="$(gh release view --json tagName --jq .tagName)"
+if [[ "${latest}" != "${PREVIOUS_TAG}" ]]; then
+  echo "A newer release exists. Run the whole workflow again." >&2
+  exit 1
+fi
+if git show-ref --verify --quiet "refs/tags/${release_tag}"; then
+  echo "Tag ${release_tag} already exists. Refusing to overwrite the release image." >&2
+  exit 1
+fi
+
+if state="$(gh release view "${release_tag}" --json isDraft,targetCommitish)"; then
+  if ! jq -e --arg sha "${GITHUB_SHA}" '.isDraft and .targetCommitish == $sha' <<<"${state}" >/dev/null; then
+    echo "Release ${release_tag} is published or belongs to another commit. Retry the original run." >&2
+    exit 1
   fi
 
   gh release upload "${release_tag}" "${assets[@]}" --clobber
@@ -51,5 +61,3 @@ else
     --title "${release_tag}" \
     --notes-file "${artifact_directory}/RELEASE_NOTES.md"
 fi
-
-gh release edit "${release_tag}" --draft=false --latest

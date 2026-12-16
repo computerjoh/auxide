@@ -138,7 +138,7 @@ impl AudioPipeline {
                     attempt.follow()
                 }
             }))
-            .user_agent(concat!("auxide/", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("auxide/{}", crate::VERSION))
             .build()
             .context("failed to build the media HTTP client")?;
         Ok(Self {

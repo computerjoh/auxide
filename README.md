@@ -41,6 +41,33 @@ The adapter can be disabled independently with `youtube.enabled = false`. You ar
 using sources and content you are permitted to play; this repository does not claim that technical
 extractability grants permission.
 
+## Releases
+
+Every Monday at 9:17 a.m. Central time, the [Release workflow](https://github.com/joshcazalas/auxide/actions/workflows/release.yml)
+publishes one release containing everything merged into `main` since the last published
+release. To ship sooner, select **Run workflow** on `main`. Both paths skip commits that
+have already shipped. A manual release resets the starting point for the next Monday.
+
+The first version is `v0.1.0`. After that, apply labels to the original PRs before release.
+The largest version increase in the batch wins.
+
+| Change | PR label | Example from `v0.1.2` |
+| --- | --- | --- |
+| Incompatible change to commands, configuration, CLI, or NixOS options | `breaking-change` | `v1.0.0` |
+| Backward-compatible feature | `enhancement` | `v0.2.0` |
+| Fix, dependency update, or routine maintenance | `bug`, `dependencies`, or no label | `v0.1.3` |
+
+Release Drafter reads the labels and groups the notes. The workflow tags the exact commit
+it built and publishes the [release bundle](https://github.com/joshcazalas/auxide/releases)
+and matching `ghcr.io/joshcazalas/auxide:vX.Y.Z` image. No version edit or release PR is
+needed. If publication fails after staging, retry the original run so the draft and image
+stay tied to the same commit.
+
+Cargo and ordinary flake builds report `0.0.0-dev`. To reproduce a versioned package
+from its checked-out tag, set the version for the Nix evaluation, for example
+`AUXIDE_RELEASE_VERSION=0.1.0 nix build --impure .#auxide`. Publishing leaves deployments
+and their flake locks untouched.
+
 ## Development
 
 Enter the pinned environment and run all local gates:
