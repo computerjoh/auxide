@@ -14,7 +14,18 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    allow:
+      - dependency-type: all
+    groups:
+      cargo-routine:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+        # These crates share types across the audio stack. A pre-1.0 minor
+        # release can break playback and should not block the weekly batch.
+        exclude-patterns: ["reqwest", "serenity", "songbird", "symphonia"]
+    # Leave room for individual upgrades that need compatibility work.
+    open-pull-requests-limit: 10
 
   - package-ecosystem: github-actions
     # Local composite actions need their own discovery directories.
