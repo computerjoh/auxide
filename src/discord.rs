@@ -1550,7 +1550,6 @@ impl BotRuntime {
         }
         let played = playlist.tracks.len();
         let listed = playlist.total;
-        let duration: Duration = playlist.tracks.iter().map(|track| track.duration).sum();
         let items = playlist
             .tracks
             .into_iter()
@@ -1578,7 +1577,7 @@ impl BotRuntime {
             .url(url.as_str())
             .colour(EMBED_COLOUR)
             .field("Tracks", bulk.accepted.to_string(), true)
-            .field("Duration", format_duration(duration), true)
+            .field("Duration", format_duration(bulk.duration), true)
             .field("Requested by", mention(authorization.user_id), true);
         // Say what was left behind rather than quietly dropping it. Entries can
         // go missing twice over: unplayable ones never became tracks, and the
