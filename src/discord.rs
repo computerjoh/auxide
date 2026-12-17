@@ -1829,7 +1829,11 @@ impl BotRuntime {
         let voice_channel_id = authorization
             .voice_channel_id
             .context("join a voice channel first, so Auxide knows where to go")?;
-        let transition = authorization.session.player.join(voice_channel_id).await?;
+        let transition = authorization
+            .session
+            .player
+            .join_from(voice_channel_id, Some(authorization.response_channel_id))
+            .await?;
         let requester = mention(authorization.user_id);
         Ok(InteractionReply::message(
             transition.snapshot.current.as_ref().map_or_else(

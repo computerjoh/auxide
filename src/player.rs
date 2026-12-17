@@ -489,8 +489,17 @@ impl GuildPlayerHandle {
     /// Returns [`PlayerError::VoiceChannelConflict`] when a session is already
     /// running elsewhere, or a channel error if the actor has stopped.
     pub async fn join(&self, voice_channel_id: u64) -> Result<PlayerTransition, PlayerError> {
+        self.join_from(voice_channel_id, None).await
+    }
+
+    pub(crate) async fn join_from(
+        &self,
+        voice_channel_id: u64,
+        origin: Option<u64>,
+    ) -> Result<PlayerTransition, PlayerError> {
         self.request(|reply| PlayerCommand::Join {
             voice_channel_id,
+            origin,
             reply,
         })
         .await?
@@ -740,6 +749,7 @@ enum PlayerCommand {
     },
     Join {
         voice_channel_id: u64,
+        origin: Option<u64>,
         reply: oneshot::Sender<Result<PlayerTransition, PlayerError>>,
     },
     SetVolume {
@@ -815,6 +825,7 @@ impl GuildPlayer {
                         // did not happen. Which one this is has to be read
                         // before the clear, because the clear is what erases the
                         // difference.
+                        let origin = self.text_channel_id;
                         let held_a_channel = self.voice_channel_id.is_some();
                         let kept_a_queue = !self.is_empty();
                         // A full clear, because the hold can now be reached with
@@ -834,7 +845,10 @@ impl GuildPlayer {
                             // other direction.
                             PlaybackDirective::None
                         };
-                        if !self.emit(self.transition(directive)).await {
+                        // Only the final notice belongs to the previous session.
+                        let mut transition = self.transition(directive);
+                        transition.snapshot.text_channel_id = origin;
+                        if !self.emit(transition).await {
                             break;
                         }
                         continue;
@@ -961,9 +975,10 @@ impl GuildPlayer {
             }
             PlayerCommand::Join {
                 voice_channel_id,
+                origin,
                 reply,
             } => {
-                let result = self.join(voice_channel_id);
+                let result = self.join(voice_channel_id, origin);
                 if let Ok(transition) = &result {
                     self.emit(transition.clone()).await;
                 }
@@ -1182,6 +1197,7 @@ impl GuildPlayer {
         self.current = None;
         self.pending.clear();
         self.voice_channel_id = None;
+        self.text_channel_id = None;
         self.idle_deadline = None;
         self.hold = None;
         self.votes.clear();
@@ -1314,7 +1330,11 @@ impl GuildPlayer {
     }
 
     /// Takes a channel, and starts a parked queue playing again.
-    fn join(&mut self, voice_channel_id: u64) -> Result<PlayerTransition, PlayerError> {
+    fn join(
+        &mut self,
+        voice_channel_id: u64,
+        origin: Option<u64>,
+    ) -> Result<PlayerTransition, PlayerError> {
         self.check_voice_channel(voice_channel_id)?;
         // Refused rather than repeated, and the mirror of what parking an
         // already-parked session does. Coming back restarts the current track
@@ -1325,6 +1345,7 @@ impl GuildPlayer {
         if self.voice_channel_id == Some(voice_channel_id) {
             return Err(PlayerError::AlreadyConnected);
         }
+        self.text_channel_id = origin.or(self.text_channel_id);
         let Some(current) = self.current.clone() else {
             // Nothing to play, so this is somebody asking Auxide to be present.
             // It waits exactly as long as an exhausted queue would.
@@ -2063,6 +2084,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(expired.directive, PlaybackDirective::IdleExpired);
+        assert_eq!(expired.snapshot.text_channel_id, Some(99));
+        assert_eq!(player.snapshot().await.unwrap().text_channel_id, None);
         assert_eq!(expired.snapshot.len(), 0);
 
         player.shutdown().await.unwrap();
@@ -2484,6 +2507,33 @@ mod tests {
         // is the one setting that survives.
         assert_eq!(stopped.snapshot.volume_percent, 30);
 
+        player.shutdown().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fresh_join_owns_its_announcement_channel_until_the_final_notice() {
+        let (player, mut effects, task) =
+            spawn_guild_player(7, 3, 8, 1, Duration::from_millis(50), 50);
+        player.enqueue(item(1), 10).await.unwrap();
+        effects.recv().await.unwrap();
+        let stopped = player.stop().await.unwrap();
+        effects.recv().await.unwrap();
+        assert_eq!(stopped.snapshot.text_channel_id, None);
+        let joined = player.join_from(11, Some(77)).await.unwrap();
+        assert_eq!(joined.snapshot.text_channel_id, Some(77));
+        effects.recv().await.unwrap();
+        let idle = time::timeout(Duration::from_secs(1), effects.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(idle.directive, PlaybackDirective::IdleDisconnect);
+        assert_eq!(idle.snapshot.text_channel_id, Some(77));
+        assert_eq!(player.snapshot().await.unwrap().text_channel_id, None);
+        assert_eq!(
+            player.join(12).await.unwrap().snapshot.text_channel_id,
+            None
+        );
         player.shutdown().await.unwrap();
         task.await.unwrap();
     }
