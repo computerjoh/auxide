@@ -56,6 +56,11 @@ pub struct Playlist {
 #[async_trait]
 pub trait SourceResolver: Send + Sync {
     async fn search(&self, query: &str) -> Result<Vec<TrackMetadata>, SourceError>;
+    /// Skip speculative work when there is no spare resolver capacity.
+    async fn suggest(&self, query: &str) -> Option<Result<Vec<TrackMetadata>, SourceError>> {
+        Some(self.search(query).await)
+    }
+
     async fn inspect(&self, url: &Url) -> Result<TrackMetadata, SourceError>;
     async fn resolve(&self, track: &TrackMetadata) -> Result<ResolvedAudio, SourceError>;
 

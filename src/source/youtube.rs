@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, ffi::OsString, time::Duration};
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use url::Url;
 
 use crate::{
@@ -145,7 +145,24 @@ impl YouTubeResolver {
         Ok(canonical_url("watch", "v", &id))
     }
 
-    async fn query(&self, target: &str) -> Result<Vec<YtDlpEntry>, SourceError> {
+    async fn permit(&self) -> Result<SemaphorePermit<'_>, SourceError> {
+        self.permits
+            .acquire()
+            .await
+            .map_err(|_| SourceError::ResolverFailed("source resolver is shutting down".to_owned()))
+    }
+
+    fn suggestion_permit(&self) -> Option<SemaphorePermit<'_>> {
+        // Check for two slots atomically, then immediately give one back for
+        // playback. A speculative lookup never queues behind foreground work.
+        self.permits.try_acquire_many(2).ok()?.split(1)
+    }
+
+    async fn query(
+        &self,
+        target: &str,
+        permit: SemaphorePermit<'_>,
+    ) -> Result<Vec<YtDlpEntry>, SourceError> {
         // Every caller but the playlist one asks about a single video, and one
         // of them is `resolve`, which must never follow a list: it fetches the
         // media for a track already chosen, and quietly resolving a different
@@ -155,7 +172,7 @@ impl YouTubeResolver {
             OsString::from("--format"),
             OsString::from(AUDIO_FORMAT),
         ];
-        self.run_yt_dlp(target, args).await
+        self.run_yt_dlp(target, args, permit).await
     }
 
     /// Lists a playlist's entries without resolving any of them.
@@ -172,21 +189,19 @@ impl YouTubeResolver {
             OsString::from("--playlist-end"),
             OsString::from(self.max_playlist_entries.to_string()),
         ];
-        self.run_yt_dlp(target, args).await
+        self.run_yt_dlp(target, args, self.permit().await?).await
     }
 
     async fn run_yt_dlp<const N: usize>(
         &self,
         target: &str,
         extra: [OsString; N],
+        _permit: SemaphorePermit<'_>,
     ) -> Result<Vec<YtDlpEntry>, SourceError> {
         if !self.config.enabled {
             return Err(SourceError::Disabled);
         }
 
-        let _permit = self.permits.acquire().await.map_err(|_| {
-            SourceError::ResolverFailed("source resolver is shutting down".to_owned())
-        })?;
         let runtime = format!("deno:{}", self.config.deno_path.display());
         let args = [
             OsString::from("--ignore-config"),
@@ -307,11 +322,12 @@ impl YouTubeResolver {
             thumbnail_url,
         })
     }
-}
 
-#[async_trait]
-impl SourceResolver for YouTubeResolver {
-    async fn search(&self, query: &str) -> Result<Vec<TrackMetadata>, SourceError> {
+    async fn search_with_permit(
+        &self,
+        query: &str,
+        permit: SemaphorePermit<'_>,
+    ) -> Result<Vec<TrackMetadata>, SourceError> {
         let query = query.trim();
         if query.is_empty() || query.len() > 200 {
             return Err(SourceError::InvalidRequest(
@@ -319,8 +335,20 @@ impl SourceResolver for YouTubeResolver {
             ));
         }
         let target = format!("ytsearch{}:{query}", self.config.search_results);
-        let entries = self.query(&target).await?;
+        let entries = self.query(&target, permit).await?;
         self.playable_metadata(&entries)
+    }
+}
+
+#[async_trait]
+impl SourceResolver for YouTubeResolver {
+    async fn search(&self, query: &str) -> Result<Vec<TrackMetadata>, SourceError> {
+        self.search_with_permit(query, self.permit().await?).await
+    }
+
+    async fn suggest(&self, query: &str) -> Option<Result<Vec<TrackMetadata>, SourceError>> {
+        let permit = self.suggestion_permit()?;
+        Some(self.search_with_permit(query, permit).await)
     }
 
     fn accepts(&self, url: &Url) -> Result<(), SourceError> {
@@ -329,7 +357,7 @@ impl SourceResolver for YouTubeResolver {
 
     async fn inspect(&self, url: &Url) -> Result<TrackMetadata, SourceError> {
         let video = Self::video_url(url)?;
-        let entries = self.query(video.as_str()).await?;
+        let entries = self.query(video.as_str(), self.permit().await?).await?;
         self.metadata(&entries[0])
     }
 
@@ -373,7 +401,7 @@ impl SourceResolver for YouTubeResolver {
 
     async fn resolve(&self, track: &TrackMetadata) -> Result<ResolvedAudio, SourceError> {
         let video = Self::video_url(&track.canonical_url)?;
-        let entries = self.query(video.as_str()).await?;
+        let entries = self.query(video.as_str(), self.permit().await?).await?;
         let entry = &entries[0];
         let fresh_metadata = self.metadata(entry)?;
         if fresh_metadata.source_id != track.source_id {
@@ -512,6 +540,32 @@ mod tests {
                 ..PlaybackConfig::default()
             },
         )
+    }
+
+    #[tokio::test]
+    async fn a_slow_suggestion_always_leaves_room_for_playback() {
+        let single = YouTubeResolver::new(
+            YouTubeConfig::default(),
+            &PlaybackConfig {
+                max_concurrent_resolutions: 1,
+                ..PlaybackConfig::default()
+            },
+        );
+        assert!(single.suggest("music").await.is_none());
+        let _playback = single.permits.try_acquire().unwrap();
+
+        let default = resolver(3600);
+        let warming = default.suggestion_permit().unwrap();
+        assert!(default.suggest("another").await.is_none());
+        let playback = tokio::time::timeout(Duration::from_secs(1), default.permit())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(default.permits.available_permits(), 0);
+        drop(warming);
+        assert!(default.suggest("music").await.is_none());
+        drop(playback);
+        assert_eq!(default.permits.available_permits(), 2);
     }
 
     #[test]
