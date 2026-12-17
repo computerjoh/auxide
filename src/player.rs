@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
+use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use thiserror::Error;
 use tokio::{
     sync::{mpsc, oneshot, watch},

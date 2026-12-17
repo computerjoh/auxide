@@ -90,6 +90,18 @@ nix develop
 nix flake check --print-build-logs
 ```
 
+### Cargo updates
+
+Dependabot checks direct and transitive Cargo dependencies weekly. It groups minor
+and patch version updates into one PR. Reqwest, Serenity, Songbird, and Symphonia
+get separate PRs because their public types must work together. Major upgrades and
+security updates stay outside the routine group.
+
+If an upgrade fails CI, keep the PR open. Push the compatibility fix to its branch
+and rerun the checks. Closing a Dependabot PR can suppress another proposal for the
+same version. If the fix needs a separate PR, keep the upgrade open until the fix
+lands and the upgrade passes. Dependabot can have ten Cargo version PRs open at once.
+
 ### Nix updates and YouTube checks
 
 Dependabot checks the inputs in `flake.lock` on Wednesdays at 9 a.m. Central.
