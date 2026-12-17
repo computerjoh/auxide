@@ -66,11 +66,8 @@ const EMBED_TITLE_CHARS: usize = 200;
 const EMBED_FOOTER_CHARS: usize = 100;
 const EMBED_DESCRIPTION_CHARS: usize = 3_800;
 
-/// The largest file `/import` will read.
-///
-/// A full hundred-track export runs to a few tens of kilobytes, so this leaves
-/// room to spare while keeping a hostile upload from being read at all.
-const MAX_IMPORT_BYTES: u32 = 512 * 1024;
+/// Shared budget for saved queues, including the 1,000-track configuration.
+const MAX_QUEUE_FILE_BYTES: usize = 1024 * 1024;
 
 /// Registers the complete Auxide command set for this application.
 ///
@@ -1457,8 +1454,7 @@ impl BotRuntime {
         if tracks.is_empty() {
             bail!("there is nothing in the queue to save");
         }
-        let saved = serde_json::to_vec_pretty(&Export { tracks })
-            .context("failed to write the queue out")?;
+        let saved = Export { tracks }.encode()?;
         Ok(
             InteractionReply::message("Here is the queue. Bring it back with `/import`.")
                 .attaching(CreateAttachment::bytes(saved, "auxide-queue.json")),
@@ -1477,19 +1473,13 @@ impl BotRuntime {
             .context("join a voice channel before using /import")?;
         let attachment =
             attachment_option(command, "file").context("attach a file that /export made")?;
-        if attachment.size > MAX_IMPORT_BYTES {
-            bail!(
-                "that file is larger than the {} KiB an exported queue can be",
-                MAX_IMPORT_BYTES / 1024
-            );
-        }
+        Export::check_size(attachment.size as usize)?;
 
         let body = attachment
             .download()
             .await
             .context("failed to read the attached file")?;
-        let export: Export =
-            serde_json::from_slice(&body).context("that file is not one /export made")?;
+        let export = Export::decode(&body)?;
 
         // Everything past this point came from a file somebody uploaded. Each
         // link is checked against what the source will accept before any of
@@ -2276,6 +2266,42 @@ fn requester_voice_channel(ctx: &Context, guild_id: u64, user_id: UserId) -> Opt
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Export {
     tracks: Vec<TrackMetadata>,
+}
+
+impl Export {
+    fn encode(&self) -> Result<Vec<u8>> {
+        // A fixed slice stops serialization as soon as it exceeds the budget,
+        // even when many tracks contain unusually long metadata.
+        let mut bytes = vec![0; MAX_QUEUE_FILE_BYTES];
+        let mut remaining = bytes.as_mut_slice();
+        if let Err(error) = serde_json::to_writer(&mut remaining, self) {
+            if error.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
+                bail!(
+                    "this queue exceeds the {} KiB file limit. Remove some tracks and try /export again",
+                    MAX_QUEUE_FILE_BYTES / 1024
+                );
+            }
+            return Err(error).context("failed to write the queue out");
+        }
+        let size = MAX_QUEUE_FILE_BYTES - remaining.len();
+        bytes.truncate(size);
+        Ok(bytes)
+    }
+
+    fn check_size(size: usize) -> Result<()> {
+        if size > MAX_QUEUE_FILE_BYTES {
+            bail!(
+                "that file is larger than the {} KiB queue file limit",
+                MAX_QUEUE_FILE_BYTES / 1024
+            );
+        }
+        Ok(())
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::check_size(bytes.len())?;
+        serde_json::from_slice(bytes).context("that file is not one /export made")
+    }
 }
 
 fn attachment_option<'a>(
@@ -3646,6 +3672,48 @@ mod tests {
             duration: Duration::from_secs(120),
             thumbnail_url: Some(Url::parse("https://i.ytimg.com/example.jpg").unwrap()),
         }
+    }
+
+    #[test]
+    fn saved_queues_round_trip_at_default_and_maximum_capacity() {
+        let mut example = track(&"音楽 ".repeat(38));
+        example.canonical_url = Url::parse("https://www.youtube.com/watch?v=abcdefghijk").unwrap();
+        for count in [
+            crate::config::PlaybackConfig::default().max_queue_length,
+            1000,
+        ] {
+            let queue = Export {
+                tracks: vec![example.clone(); count],
+            };
+            let old = serde_json::to_vec_pretty(&queue).unwrap();
+            if count == 1000 {
+                assert!(old.len() > 512 * 1024);
+            }
+            assert_eq!(Export::decode(&old).unwrap().tracks, queue.tracks);
+            let bytes = queue.encode().unwrap();
+            assert_eq!(Export::decode(&bytes).unwrap().tracks, queue.tracks);
+        }
+    }
+
+    #[test]
+    fn oversized_queue_files_are_refused_in_both_directions() {
+        let queue = Export {
+            tracks: vec![track(&"x".repeat(MAX_QUEUE_FILE_BYTES))],
+        };
+        assert!(
+            queue
+                .encode()
+                .unwrap_err()
+                .to_string()
+                .contains("Remove some tracks")
+        );
+        assert!(Export::check_size(MAX_QUEUE_FILE_BYTES).is_ok());
+        assert!(
+            Export::decode(&vec![b' '; MAX_QUEUE_FILE_BYTES + 1])
+                .unwrap_err()
+                .to_string()
+                .contains("file limit")
+        );
     }
 
     #[test]
