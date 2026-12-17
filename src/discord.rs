@@ -1144,19 +1144,11 @@ impl BotRuntime {
             .guild_id
             .context("Auxide commands are available only in configured servers")?
             .get();
-        let member = command
-            .member
-            .as_deref()
-            .context("Discord did not supply server membership for this request")?;
         self.check_access(
             guild_id,
             command.channel_id.get(),
             command.user.id,
-            &member
-                .roles
-                .iter()
-                .map(|role| role.get())
-                .collect::<Vec<_>>(),
+            &member_roles(command.member.as_deref())?,
         )?;
         Ok(guild_id)
     }
@@ -1169,19 +1161,11 @@ impl BotRuntime {
         let guild_id = component
             .guild_id
             .context("Auxide controls are available only in configured servers")?;
-        let member = component
-            .member
-            .as_ref()
-            .context("Discord did not supply server membership for this request")?;
         self.check_access(
             guild_id.get(),
             component.channel_id.get(),
             component.user.id,
-            &member
-                .roles
-                .iter()
-                .map(|role| role.get())
-                .collect::<Vec<_>>(),
+            &member_roles(component.member.as_ref())?,
         )?;
         self.authorization(
             ctx,
@@ -2071,6 +2055,11 @@ fn mode_option(command: &CommandInteraction) -> Option<&str> {
             CommandDataOptionValue::String(value) => Some(value.as_str()),
             _ => None,
         })
+}
+
+fn member_roles(member: Option<&serenity::model::guild::Member>) -> Result<Vec<u64>> {
+    let member = member.context("Discord did not supply server membership for this request")?;
+    Ok(member.roles.iter().map(|role| role.get()).collect())
 }
 
 fn integer_option(command: &CommandInteraction, name: &str) -> Option<u64> {

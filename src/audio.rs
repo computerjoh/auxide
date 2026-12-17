@@ -27,7 +27,7 @@ use tokio::{
 };
 use tokio_util::{io::StreamReader, sync::CancellationToken};
 
-use crate::source::{SourceResolver, TrackMetadata};
+use crate::source::{ResolvedAudio, SourceResolver, TrackMetadata};
 
 /// Span a single ranged request asks for.
 ///
@@ -181,27 +181,39 @@ impl AudioPipeline {
             .context("audio preparation timed out")?
     }
 
+    fn chunked_request(
+        &self,
+        track: &TrackMetadata,
+        audio: &ResolvedAudio,
+        cancellation: CancellationToken,
+    ) -> Result<ChunkedHttpRequest> {
+        Ok(ChunkedHttpRequest {
+            client: self.http.clone(),
+            resolver: Arc::clone(&self.resolver),
+            track: track.clone(),
+            format_id: audio.byte_format().map(str::to_owned),
+            url: audio.stream_url.to_string(),
+            headers: convert_headers(&audio.headers)?,
+            cancellation,
+        })
+    }
+
     async fn prepare_input(
         &self,
         track: &TrackMetadata,
         cancellation: CancellationToken,
     ) -> Result<Input> {
         let audio = self.resolver.resolve(track).await?;
-        let headers = convert_headers(&audio.headers)?;
         let input = match audio.protocol.as_deref() {
-            None | Some("https") => Input::Lazy(Box::new(ChunkedHttpRequest {
-                client: self.http.clone(),
-                resolver: Arc::clone(&self.resolver),
-                track: track.clone(),
-                format_id: audio.byte_format().map(str::to_owned),
-                url: audio.stream_url.to_string(),
-                headers,
-                cancellation: cancellation.clone(),
-            })),
+            None | Some("https") => Input::Lazy(Box::new(self.chunked_request(
+                track,
+                &audio,
+                cancellation.clone(),
+            )?)),
             Some("m3u8" | "m3u8_native") => HlsRequest::new_with_headers(
                 self.http.clone(),
                 audio.stream_url.to_string(),
-                headers,
+                convert_headers(&audio.headers)?,
             )
             .into(),
             Some(protocol) => bail!("source selected unsupported media protocol {protocol:?}"),
@@ -267,20 +279,11 @@ impl AudioPipeline {
     /// this does not read.
     pub async fn reach(&self, track: &TrackMetadata, wanted: u64) -> Result<MediaReach> {
         let audio = self.resolver.resolve(track).await?;
-        let headers = convert_headers(&audio.headers)?;
         match audio.protocol.as_deref() {
             None | Some("https") => {}
             Some(protocol) => bail!("media is served over {protocol:?}, which this cannot read"),
         }
-        let request = ChunkedHttpRequest {
-            client: self.http.clone(),
-            resolver: Arc::clone(&self.resolver),
-            track: track.clone(),
-            format_id: audio.byte_format().map(str::to_owned),
-            url: audio.stream_url.to_string(),
-            headers,
-            cancellation: CancellationToken::new(),
-        };
+        let request = self.chunked_request(track, &audio, CancellationToken::new())?;
         let total = request.probe_length().await;
         let mut stream = request.open(0);
         let mut fetched = 0;
@@ -890,7 +893,7 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::source::{ResolvedAudio, SourceError};
+    use crate::source::SourceError;
 
     /// How a fake origin should answer one request.
     #[derive(Clone, Copy)]

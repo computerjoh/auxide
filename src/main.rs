@@ -5,7 +5,7 @@ use auxide::{
     audio::AudioPipeline,
     config::{Config, ObservabilityConfig},
     discord::{register_commands, run},
-    source::{SourceResolver, YouTubeResolver},
+    source::{SourceResolver, TrackMetadata, YouTubeResolver},
     spike::{VoiceSpikeSource, run_voice_spike},
 };
 use clap::{Parser, Subcommand};
@@ -98,6 +98,20 @@ fn parse_url(value: &str) -> Result<Url, String> {
     Url::parse(value).map_err(|error| error.to_string())
 }
 
+fn youtube(config: &Config) -> YouTubeResolver {
+    YouTubeResolver::new(config.youtube.clone(), &config.playback)
+}
+
+// The source check reads these three tab-separated fields from stdout.
+fn print_track(track: &TrackMetadata) {
+    println!(
+        "{}\t{}\t{}",
+        track.source_id,
+        track.duration.as_secs(),
+        track.title
+    );
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -115,28 +129,18 @@ async fn main() -> Result<()> {
             tracing::info!("configuration is valid");
         }
         Command::YouTubeInspect { url } => {
-            let resolver = YouTubeResolver::new(config.youtube.clone(), &config.playback);
+            let resolver = youtube(&config);
             let track = resolver.inspect(&url).await?;
-            println!(
-                "{}\t{}\t{}",
-                track.source_id,
-                track.duration.as_secs(),
-                track.title
-            );
+            print_track(&track);
         }
         Command::YouTubeSearch { query } => {
-            let resolver = YouTubeResolver::new(config.youtube.clone(), &config.playback);
+            let resolver = youtube(&config);
             for track in resolver.search(&query).await? {
-                println!(
-                    "{}\t{}\t{}",
-                    track.source_id,
-                    track.duration.as_secs(),
-                    track.title
-                );
+                print_track(&track);
             }
         }
         Command::YouTubePlaylist { url } => {
-            let resolver = YouTubeResolver::new(config.youtube.clone(), &config.playback);
+            let resolver = youtube(&config);
             let playlist = resolver
                 .playlist(&url)
                 .await?
@@ -148,19 +152,11 @@ async fn main() -> Result<()> {
                 playlist.total
             );
             for track in playlist.tracks {
-                println!(
-                    "{}\t{}\t{}",
-                    track.source_id,
-                    track.duration.as_secs(),
-                    track.title
-                );
+                print_track(&track);
             }
         }
         Command::YouTubeFetch { url, bytes } => {
-            let resolver = Arc::new(YouTubeResolver::new(
-                config.youtube.clone(),
-                &config.playback,
-            ));
+            let resolver = Arc::new(youtube(&config));
             let track = resolver.inspect(&url).await?;
             let pipeline = AudioPipeline::new(resolver, config.playback.output_volume)?;
             let reach = pipeline.reach(&track, bytes).await?;
@@ -173,10 +169,7 @@ async fn main() -> Result<()> {
             );
         }
         Command::YouTubeProbe { url, packets } => {
-            let resolver = Arc::new(YouTubeResolver::new(
-                config.youtube.clone(),
-                &config.playback,
-            ));
+            let resolver = Arc::new(youtube(&config));
             let track = resolver.inspect(&url).await?;
             let pipeline = AudioPipeline::new(resolver, config.playback.output_volume)?;
             let probe = pipeline.probe(&track, packets).await?;
