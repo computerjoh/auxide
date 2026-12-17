@@ -232,6 +232,8 @@ pub struct RemovedTracks {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BulkEnqueue {
     pub accepted: usize,
+    /// Total playing time of just the accepted prefix of this batch.
+    pub duration: Duration,
     /// Items the queue had no room for.
     pub refused: usize,
     pub transition: PlayerTransition,
@@ -1118,6 +1120,9 @@ impl GuildPlayer {
         let mut items = items;
         items.truncate(room);
         let accepted = items.len();
+        let duration = items.iter().fold(Duration::ZERO, |total, item| {
+            total.saturating_add(item.track.duration)
+        });
         let mut items = items.into_iter();
         let directive = if let Some(first) = items.next() {
             let directive = self.enqueue(first, voice_channel_id)?.directive;
@@ -1131,6 +1136,7 @@ impl GuildPlayer {
         };
         Ok(BulkEnqueue {
             accepted,
+            duration,
             refused: offered - accepted,
             transition: self.transition(directive),
         })
@@ -1658,6 +1664,25 @@ mod tests {
 
         player.shutdown().await.unwrap();
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_duration_only_includes_accepted_tracks() {
+        for (limit, seconds) in [(2, 120), (3, 420)] {
+            let (player, _effects, task) =
+                spawn_guild_player(7, limit, 8, 1, Duration::from_secs(30), 50);
+            player.enqueue(item(1), 10).await.unwrap();
+            let mut short = item(2);
+            short.track.duration = Duration::from_secs(120);
+            let mut long = item(3);
+            long.track.duration = Duration::from_secs(300);
+            let batch = player.enqueue_all(vec![short, long], 10).await.unwrap();
+            assert_eq!(batch.duration, Duration::from_secs(seconds));
+            assert_eq!(batch.accepted, limit - 1);
+            assert_eq!(batch.refused, 3 - limit);
+            player.shutdown().await.unwrap();
+            task.await.unwrap();
+        }
     }
 
     #[tokio::test]
