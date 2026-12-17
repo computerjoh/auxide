@@ -1,3 +1,15 @@
+mod access;
+mod commands;
+mod responses;
+mod sessions;
+
+use access::ensure_installation_is_a_boundary;
+use commands::{RETIRED_COMMANDS, command_definitions, help_text};
+use responses::{
+    Audience, command_audience, followup_message, no_mentions, response_message, update_message,
+};
+use sessions::{GuildSession, RunningSession};
+
 use crate::shutdown::shutdown_signal;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -7,23 +19,20 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
-use rand::random;
 use secrecy::ExposeSecret;
 use serenity::{
     async_trait,
     builder::{
-        CreateActionRow, CreateAllowedMentions, CreateAttachment, CreateAutocompleteResponse,
-        CreateButton, CreateCommand, CreateCommandOption, CreateEmbed, CreateEmbedAuthor,
-        CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseFollowup,
-        CreateInteractionResponseMessage, CreateMessage, EditInteractionResponse,
+        CreateActionRow, CreateAttachment, CreateAutocompleteResponse, CreateButton, CreateEmbed,
+        CreateEmbedAuthor, CreateEmbedFooter, CreateInteractionResponse, CreateMessage,
+        EditInteractionResponse,
     },
     client::ClientBuilder,
     client::{Context, EventHandler},
     gateway::{ConnectionStage, ShardStageUpdateEvent},
     http::{Http, HttpBuilder},
     model::application::{
-        Command, CommandDataOptionValue, CommandInteraction, CommandOptionType,
-        ComponentInteraction, Interaction,
+        Command, CommandDataOptionValue, CommandInteraction, ComponentInteraction, Interaction,
     },
     model::gateway::Ready,
     model::id::{ChannelId, GuildId, UserId},
@@ -32,7 +41,6 @@ use serenity::{
 use songbird::{SerenityInit, Songbird};
 use tokio::{
     sync::{Mutex, mpsc, watch},
-    task::JoinHandle,
     time,
 };
 use tokio_util::sync::CancellationToken;
@@ -54,7 +62,6 @@ use crate::{
 
 const SEARCH_SELECTION_TTL: Duration = Duration::from_secs(120);
 const MAX_PENDING_SEARCHES: usize = 128;
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The colour on every Auxide embed, so a channel reads them as one voice.
 const EMBED_COLOUR: u32 = 0x00B5_732E;
@@ -127,25 +134,6 @@ pub async fn register_commands(config: &Config, clear_guild: Option<u64>) -> Res
             .await
             .with_context(|| format!("failed to clear guild commands in {guild_id}"))?;
         tracing::info!(guild_id, "cleared guild-scoped commands");
-    }
-    Ok(())
-}
-
-/// Refuses the combination that would let anyone use this bot.
-///
-/// Serving every installed server is safe precisely because only the owner can
-/// install it. If the application is also publicly installable, that reasoning
-/// collapses: anyone could add it and drive it. Rather than trust the two
-/// settings to be kept in agreement by hand, treat disagreement as a
-/// configuration error.
-fn ensure_installation_is_a_boundary(config: &Config, bot_public: bool) -> Result<()> {
-    if config.discord.allow_all_guilds && bot_public {
-        bail!(
-            "this application is publicly installable while discord.allow_all_guilds serves every \
-             server, so anyone could add Auxide and control it. Disable Public Bot on the Bot page \
-             of the Discord Developer Portal, or set discord.allow_all_guilds = false and list the \
-             permitted servers in discord.guilds."
-        );
     }
     Ok(())
 }
@@ -300,240 +288,6 @@ fn build_http(token: &str, api_base: Option<&str>) -> Http {
     builder.build()
 }
 
-/// Every command Auxide registers.
-///
-/// Which members of a server may run which of these is deliberately not decided
-/// here. Discord already has a per-command permission editor, an audit log, and
-/// somewhere for a server's own administrators to reach both — so these are
-/// registered open, and narrowing them is something a server does to itself
-/// without anybody touching a file on the host.
-///
-/// The one restriction applied to all of them is that they are useless outside
-/// a server. Auxide has a queue, a voice channel, and a room per server; a
-/// direct message has none of those, so a command offered there could only ever
-/// be refused.
-fn command_definitions() -> Vec<CreateCommand> {
-    playing_commands()
-        .into_iter()
-        .chain(queue_commands())
-        .chain([
-            CreateCommand::new("help").description("What Auxide can do, and who sees each answer")
-        ])
-        .map(|command| command.dm_permission(false))
-        .collect()
-}
-
-/// Retired commands can remain cached by Discord after an upgrade.
-const RETIRED_COMMANDS: [&str; 4] = ["seek", "forward", "rewind", "restart"];
-
-/// How `/help` groups commands, by name.
-///
-/// Only the grouping lives here; every description is read back from the
-/// command as it will be registered. A command missing from this table still
-/// appears in help under the last heading, so adding one can leave it in the
-/// wrong place but never make it disappear.
-const HELP_GROUPS: [(&str, &[&str]); 4] = [
-    (
-        "Playing",
-        &["play", "now-playing", "skip", "pause", "resume", "volume"],
-    ),
-    (
-        "The queue",
-        &[
-            "queue", "clear", "remove", "shuffle", "repeat", "history", "export", "import",
-        ],
-    ),
-    ("The voice channel", &["join", "leave", "stop"]),
-    ("About Auxide", &["help"]),
-];
-
-/// Reads back a command's name and description as it will be registered.
-///
-/// Serenity keeps a builder's fields private, so the payload it produces is the
-/// only place to read them from. Going through that rather than keeping a
-/// second list of descriptions is what stops help from ever describing a
-/// command that is not there, or wording one differently from Discord's own
-/// command picker.
-fn described(command: &CreateCommand) -> Option<(String, String)> {
-    let payload = serde_json::to_value(command).ok()?;
-    let name = payload.get("name")?.as_str()?.to_owned();
-    let description = payload.get("description")?.as_str()?.to_owned();
-    Some((name, description))
-}
-
-/// Renders every registered command, grouped, plus the rules worth knowing.
-fn help_text() -> String {
-    let commands = command_definitions();
-    let described = commands.iter().filter_map(described).collect::<Vec<_>>();
-    let mut listed = BTreeSet::new();
-    let mut text = String::new();
-
-    for (heading, names) in HELP_GROUPS {
-        let mut group = String::new();
-        for name in names {
-            if let Some((name, description)) =
-                described.iter().find(|(candidate, _)| candidate == name)
-            {
-                listed.insert(name.clone());
-                let _ = writeln!(group, "`/{name}` — {description}");
-            }
-        }
-        if !group.is_empty() {
-            let _ = write!(text, "**{heading}**\n{group}\n");
-        }
-    }
-    // A command nobody thought to group is still a command somebody can run.
-    for (name, description) in described.iter().filter(|(name, _)| !listed.contains(name)) {
-        let _ = writeln!(text, "`/{name}` — {description}");
-    }
-
-    text.push_str(
-        "**Worth knowing**\n\
-         Search results and refusals reach only you; what you queued, skipped, or stopped \
-         reaches the channel.\n\
-         An empty queue is not a departure — Auxide waits, and every track that plays resets \
-         that wait.\n\
-         Skipping somebody else's track needs half the channel to agree. Your own never does.",
-    );
-    text
-}
-
-/// Commands about what is playing now.
-fn playing_commands() -> Vec<CreateCommand> {
-    vec![
-        CreateCommand::new("play")
-            .description("Queue a YouTube URL or search")
-            .add_option(
-                CreateCommandOption::new(
-                    CommandOptionType::String,
-                    "query",
-                    "YouTube URL or search terms",
-                )
-                .required(true)
-                .set_autocomplete(true)
-                .min_length(1)
-                .max_length(200),
-            ),
-        CreateCommand::new("queue")
-            .description("Show the current queue")
-            .add_option(
-                CreateCommandOption::new(
-                    CommandOptionType::Integer,
-                    "page",
-                    "Which page of waiting tracks to show",
-                )
-                .required(false)
-                .min_int_value(1),
-            ),
-        CreateCommand::new("clear").description("Drop everything waiting, and keep playing"),
-        CreateCommand::new("remove")
-            .description("Take one waiting track out of the queue")
-            .add_option(
-                CreateCommandOption::new(
-                    CommandOptionType::Integer,
-                    "position",
-                    "Its number in /queue",
-                )
-                .required(true)
-                .min_int_value(1),
-            ),
-        CreateCommand::new("skip")
-            .description("Skip the current track, or take waiting ones out")
-            .add_option(
-                CreateCommandOption::new(
-                    CommandOptionType::String,
-                    "tracks",
-                    "A waiting position or run of them, like 3 or 3-7",
-                )
-                .required(false)
-                .min_length(1)
-                .max_length(16),
-            )
-            .add_option(
-                CreateCommandOption::new(
-                    CommandOptionType::User,
-                    "requester",
-                    "Take out everything this person queued",
-                )
-                .required(false),
-            ),
-    ]
-}
-
-/// Commands about the queue behind it.
-fn queue_commands() -> Vec<CreateCommand> {
-    vec![
-        CreateCommand::new("history")
-            .description("Show what has already played, or queue one of them again")
-            .add_option(
-                CreateCommandOption::new(CommandOptionType::Integer, "page", "Which page to show")
-                    .required(false)
-                    .min_int_value(1),
-            )
-            .add_option(
-                CreateCommandOption::new(
-                    CommandOptionType::Integer,
-                    "replay",
-                    "Queue this one again, by its number",
-                )
-                .required(false)
-                .min_int_value(1),
-            ),
-        CreateCommand::new("export").description("Save the queue to a file you can bring back"),
-        CreateCommand::new("import")
-            .description("Queue everything in a file /export made")
-            .add_option(
-                CreateCommandOption::new(
-                    CommandOptionType::Attachment,
-                    "file",
-                    "A file /export made",
-                )
-                .required(true),
-            ),
-        CreateCommand::new("join")
-            .description("Come into your voice channel, and pick up any queue"),
-        CreateCommand::new("leave").description("Leave the voice channel, and keep the queue"),
-        CreateCommand::new("stop").description("Clear the queue and disconnect"),
-        CreateCommand::new("shuffle")
-            .description("Play the queue in random order, or reorder it once")
-            .add_option(
-                CreateCommandOption::new(
-                    CommandOptionType::String,
-                    "mode",
-                    "Omit to turn shuffle on or off",
-                )
-                .required(false)
-                .add_string_choice("on", "on")
-                .add_string_choice("off", "off")
-                .add_string_choice("once", "once"),
-            ),
-        CreateCommand::new("repeat")
-            .description("Choose what happens when a track ends")
-            .add_option(
-                CreateCommandOption::new(CommandOptionType::String, "mode", "What to repeat")
-                    .required(true)
-                    .add_string_choice("off", "off")
-                    .add_string_choice("single", "single")
-                    .add_string_choice("all", "all"),
-            ),
-        CreateCommand::new("now-playing").description("Show the current track"),
-        CreateCommand::new("pause").description("Hold the current track where it is"),
-        CreateCommand::new("resume").description("Continue a held track"),
-        CreateCommand::new("volume")
-            .description("Show or set how loud Auxide plays")
-            .add_option(
-                CreateCommandOption::new(
-                    CommandOptionType::Integer,
-                    "level",
-                    "Percent of the source's own level; omit to show the current one",
-                )
-                .required(false)
-                .min_int_value(1)
-                .max_int_value(u64::from(MAX_VOLUME_PERCENT)),
-            ),
-    ]
-}
-
 struct DiscordHandler {
     runtime: Arc<BotRuntime>,
 }
@@ -609,32 +363,6 @@ struct BotRuntime {
     pending_searches: Mutex<HashMap<Uuid, PendingSearch>>,
     observability: ObservabilityState,
     cancellation: CancellationToken,
-}
-
-#[derive(Clone)]
-struct GuildSession {
-    player: GuildPlayerHandle,
-}
-
-struct RunningSession {
-    handle: GuildSession,
-    cancellation: CancellationToken,
-    actor: JoinHandle<()>,
-    worker: JoinHandle<()>,
-}
-
-impl RunningSession {
-    async fn close(self) {
-        self.cancellation.cancel();
-        let deadline = time::Instant::now() + SHUTDOWN_TIMEOUT;
-        let _ = time::timeout_at(deadline, self.handle.player.shutdown()).await;
-        for mut task in [self.actor, self.worker] {
-            if time::timeout_at(deadline, &mut task).await.is_err() {
-                task.abort();
-                let _ = task.await;
-            }
-        }
-    }
 }
 
 /// The part of a message that is the same whichever route it takes to Discord.
@@ -733,21 +461,6 @@ struct PendingSearch {
     tracks: Vec<TrackMetadata>,
 }
 
-/// Who a command's answer is for.
-///
-/// Auxide is driven by a room, not by one person: what somebody queued or
-/// skipped is the room's business, while their half-finished search and the
-/// reason a command was refused are not. This is fixed before the interaction is
-/// acknowledged because Discord decides an interaction's audience when it is
-/// first answered and will not revisit it afterwards.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Audience {
-    /// Visible to the whole text channel.
-    Channel,
-    /// Visible only to the person who ran the command.
-    Requester,
-}
-
 #[derive(Debug)]
 struct InteractionReply {
     content: String,
@@ -814,63 +527,6 @@ impl BotRuntime {
         }
     }
 
-    /// Returns this server's player, creating it on first use.
-    ///
-    /// Refusing past [`DiscordConfig::max_guilds`] keeps an unbounded number of
-    /// servers from becoming an unbounded number of actors and queues. It is a
-    /// per-request refusal, so servers already being served keep working.
-    ///
-    /// [`DiscordConfig::max_guilds`]: crate::config::DiscordConfig::max_guilds
-    async fn session(&self, guild_id: u64, http: &Arc<Http>) -> Result<GuildSession> {
-        let mut sessions = self.sessions.lock().await;
-        if self.cancellation.is_cancelled() {
-            bail!("Auxide is shutting down");
-        }
-        if let Some(slot) = sessions.get(&guild_id) {
-            return slot
-                .as_ref()
-                .map(|session| session.handle.clone())
-                .context("this server is disconnecting");
-        }
-        if sessions.len() >= self.config.discord.max_guilds {
-            bail!("Auxide is already serving as many servers as it is configured to hold");
-        }
-
-        let (player, transitions, actor_task) = spawn_guild_player(
-            guild_id,
-            self.config.playback.max_queue_length,
-            self.config.playback.actor_mailbox_capacity,
-            random(),
-            Duration::from_secs(self.config.playback.idle_timeout_seconds),
-            self.config.playback.starting_volume_percent(),
-        );
-        let voice = self.voice_factory.create(guild_id);
-        let cancellation = self.cancellation.child_token();
-        let worker_task = tokio::spawn(playback_worker(
-            guild_id,
-            player.clone(),
-            transitions,
-            Arc::clone(&voice),
-            self.announcer(http),
-            self.observability.clone(),
-            cancellation.clone(),
-        ));
-        let session = GuildSession { player };
-        sessions.insert(
-            guild_id,
-            Some(RunningSession {
-                handle: session.clone(),
-                cancellation,
-                actor: actor_task,
-                worker: worker_task,
-            }),
-        );
-        self.observability
-            .set_guild_players(sessions.len().try_into().unwrap_or(u64::MAX));
-        tracing::info!(guild_id, servers = sessions.len(), "started a guild player");
-        Ok(session)
-    }
-
     async fn suggest(&self, ctx: &Context, autocomplete: &CommandInteraction) {
         let choices = match autocomplete.data.autocomplete().filter(|option| {
             option.name == "query" && self.check_command_access(autocomplete).is_ok()
@@ -896,20 +552,6 @@ impl BotRuntime {
             http: Arc::clone(http),
             config: Arc::clone(&self.config),
         }
-    }
-
-    /// Returns a server's player only if it already has one.
-    ///
-    /// Voice traffic arrives for every server Auxide sits in, including ones
-    /// that have never issued a command, so this deliberately cannot create a
-    /// player the way [`BotRuntime::session`] does.
-    async fn existing_session(&self, guild_id: u64) -> Option<GuildSession> {
-        self.sessions
-            .lock()
-            .await
-            .get(&guild_id)
-            .and_then(Option::as_ref)
-            .map(|session| session.handle.clone())
     }
 
     /// Ends the session once the last person leaves the channel Auxide is in.
@@ -1174,41 +816,6 @@ impl BotRuntime {
             component.user.id,
         )
         .await
-    }
-
-    fn check_access(
-        &self,
-        guild_id: u64,
-        response_channel_id: u64,
-        user_id: UserId,
-        role_ids: &[u64],
-    ) -> Result<()> {
-        if !self.config.allows_guild(guild_id) {
-            bail!("server {guild_id} is not allowlisted");
-        }
-        // A server with no entry of its own is unrestricted within itself, the
-        // same treatment an entry with empty lists already receives. Narrowing
-        // one server therefore stays possible without enumerating the others.
-        if let Some(guild) = self.config.guild(guild_id) {
-            // Both of these are the host's boundary rather than the server's,
-            // and saying so is the difference between an administrator fixing
-            // it and hunting for a Discord setting that was never involved.
-            if !guild.command_channel_ids.is_empty()
-                && !guild.command_channel_ids.contains(&response_channel_id)
-            {
-                bail!(
-                    "Auxide's own configuration does not enable commands in this channel. That \
-                     is set on the host that runs the bot, not in Discord."
-                );
-            }
-            if !identity_is_authorized(guild, user_id.get(), role_ids) {
-                bail!(
-                    "Auxide's own configuration does not list you as permitted to control it. \
-                     That is set on the host that runs the bot, not in Discord."
-                );
-            }
-        }
-        Ok(())
     }
 
     async fn authorization(
@@ -1992,30 +1599,6 @@ impl BotRuntime {
                 .announcing(announcement),
         )
     }
-
-    async fn retire_session(&self, guild_id: u64) {
-        let entry = self
-            .sessions
-            .lock()
-            .await
-            .get_mut(&guild_id)
-            .and_then(Option::take);
-        if let Some(entry) = entry {
-            entry.close().await;
-            let mut sessions = self.sessions.lock().await;
-            sessions.remove(&guild_id);
-            self.observability
-                .set_guild_players(sessions.len().try_into().unwrap_or(u64::MAX));
-        }
-    }
-
-    async fn shutdown(&self) {
-        self.cancellation.cancel();
-        let sessions = std::mem::take(&mut *self.sessions.lock().await);
-        futures_util::future::join_all(sessions.into_values().flatten().map(RunningSession::close))
-            .await;
-        self.observability.set_guild_players(0);
-    }
 }
 
 #[derive(Clone)]
@@ -2025,24 +1608,6 @@ struct Authorization {
     user_id: u64,
     voice_channel_id: Option<u64>,
     session: GuildSession,
-}
-
-/// Decides who a command's answer is for, before Discord is told anything.
-///
-/// Commands that change what the room hears are announced to the room. Ones that
-/// only look something up, and a search whose answer is a list of candidates
-/// nobody has chosen between yet, stay with the person who ran them.
-fn command_audience(command: &CommandInteraction) -> Audience {
-    // Three commands are told apart by an argument: `/play` by whether its
-    // query is a link, and `/volume` and `/history` by whether they were given
-    // anything to change with. A page number is not one of those.
-    let argument = match command.data.name.as_str() {
-        "play" => query_option(command),
-        "volume" => volume_option(command).map(|_| "level"),
-        "history" => integer_option(command, "replay").map(|_| "replay"),
-        _ => None,
-    };
-    audience_for(&command.data.name, argument)
 }
 
 fn mode_option(command: &CommandInteraction) -> Option<&str> {
@@ -2084,24 +1649,6 @@ fn volume_option(command: &CommandInteraction) -> Option<u16> {
             CommandDataOptionValue::Integer(value) => u16::try_from(*value).ok(),
             _ => None,
         })
-}
-
-fn audience_for(command: &str, argument: Option<&str>) -> Audience {
-    match command {
-        // A URL is played outright, so the answer is the track. Search terms
-        // are answered with candidates, and the choice announces itself once it
-        // is made.
-        "play" if argument.is_some_and(|query| Url::parse(query).is_ok()) => Audience::Channel,
-        // Setting the level changes what the room hears; asking what it is does
-        // not.
-        "volume" | "history" if argument.is_some() => Audience::Channel,
-        // Everything that changes what the room hears answers the room.
-        // Queueing a whole file does; asking what already played, or saving it,
-        // does not.
-        "skip" | "stop" | "shuffle" | "repeat" | "pause" | "resume" | "clear" | "remove"
-        | "import" | "join" | "leave" => Audience::Channel,
-        _ => Audience::Requester,
-    }
 }
 
 fn user_option(command: &CommandInteraction, name: &str) -> Option<u64> {
@@ -2242,16 +1789,6 @@ fn format_hold(hold: Duration) -> String {
         1 => "1 minute".to_owned(),
         _ => format!("{minutes} minutes"),
     }
-}
-
-fn identity_is_authorized(guild: &GuildConfig, user_id: u64, role_ids: &[u64]) -> bool {
-    if guild.authorized_user_ids.is_empty() && guild.authorized_role_ids.is_empty() {
-        return true;
-    }
-    guild.authorized_user_ids.contains(&user_id)
-        || role_ids
-            .iter()
-            .any(|role| guild.authorized_role_ids.contains(role))
 }
 
 fn requester_voice_channel(ctx: &Context, guild_id: u64, user_id: UserId) -> Option<u64> {
@@ -2954,37 +2491,6 @@ fn bounded_message(value: String) -> String {
     } else {
         value.chars().take(1_949).collect::<String>() + "…"
     }
-}
-
-fn no_mentions() -> CreateAllowedMentions {
-    CreateAllowedMentions::new()
-        .everyone(false)
-        .all_roles(false)
-        .all_users(false)
-        .replied_user(false)
-}
-
-fn response_message(content: impl Into<String>) -> CreateInteractionResponseMessage {
-    CreateInteractionResponseMessage::new()
-        .content(bounded_message(content.into()))
-        .ephemeral(true)
-        .allowed_mentions(no_mentions())
-}
-
-fn update_message(content: impl Into<String>) -> CreateInteractionResponseMessage {
-    CreateInteractionResponseMessage::new()
-        .content(bounded_message(content.into()))
-        .allowed_mentions(no_mentions())
-}
-
-/// Builds a follow-up message, which is channel-visible unless made ephemeral.
-///
-/// Follow-ups travel on the interaction's own token, so they reach the channel
-/// without Auxide holding permission to post there of its own accord.
-fn followup_message(content: impl Into<String>) -> CreateInteractionResponseFollowup {
-    CreateInteractionResponseFollowup::new()
-        .content(bounded_message(content.into()))
-        .allowed_mentions(no_mentions())
 }
 
 /// End-to-end tests of a real player driving a real worker, with a fake voice
@@ -3779,7 +3285,7 @@ mod tests {
     use super::*;
     use crate::player::PlayerError;
 
-    fn guild() -> GuildConfig {
+    pub(super) fn guild() -> GuildConfig {
         GuildConfig {
             guild_id: 1,
             command_channel_ids: BTreeSet::new(),
@@ -3788,17 +3294,6 @@ mod tests {
             announce_channel_id: None,
             announce_tracks: false,
         }
-    }
-
-    #[test]
-    fn authorization_is_open_only_when_both_identity_lists_are_empty() {
-        let mut config = guild();
-        assert!(identity_is_authorized(&config, 10, &[]));
-        config.authorized_user_ids.insert(11);
-        assert!(!identity_is_authorized(&config, 10, &[]));
-        assert!(identity_is_authorized(&config, 11, &[]));
-        config.authorized_role_ids.insert(22);
-        assert!(identity_is_authorized(&config, 10, &[22]));
     }
 
     #[test]
@@ -4018,163 +3513,10 @@ mod tests {
     }
 
     #[test]
-    fn every_command_is_offered_only_inside_a_server() {
-        // Auxide has a queue, a voice channel, and a room per server. A command
-        // offered in a direct message could only ever be refused, so none of
-        // them should be offered there — and a command added later must not be
-        // able to slip through without this.
-        for command in command_definitions() {
-            let payload = serde_json::to_value(&command).expect("a command serialises");
-            let name = payload["name"].as_str().unwrap_or_default().to_owned();
-            assert_eq!(
-                payload
-                    .get("dm_permission")
-                    .and_then(serde_json::Value::as_bool),
-                Some(false),
-                "/{name} is offered in direct messages"
-            );
-        }
-    }
-
-    #[test]
-    fn nothing_is_narrowed_before_a_server_has_narrowed_it() {
-        // Deciding here who may run what would take the decision away from the
-        // server administrators who have Discord's editor, its audit log, and
-        // the context to use both.
-        for command in command_definitions() {
-            let payload = serde_json::to_value(&command).expect("a command serialises");
-            let name = payload["name"].as_str().unwrap_or_default().to_owned();
-            assert!(
-                payload.get("default_member_permissions").is_none(),
-                "/{name} decides who may run it, instead of leaving that to the server"
-            );
-        }
-    }
-
-    #[test]
-    fn help_describes_every_command_that_is_registered() {
-        let text = help_text();
-        for command in command_definitions() {
-            let (name, description) =
-                described(&command).expect("a registered command has a name and a description");
-            assert!(
-                text.contains(&format!("`/{name}` — {description}")),
-                "/{name} is registered but missing from help"
-            );
-        }
-        // Including itself, which is the command somebody runs to find the
-        // others.
-        assert!(text.contains("`/help`"));
-    }
-
-    #[test]
-    fn a_withdrawn_command_is_offered_nowhere() {
-        // Discord's picker, `/help`, and the dispatcher are three different
-        // places a command can be visible, and a command that is off has to be
-        // off in all of them: one that help still lists is a promise the bot
-        // will refuse, and one Discord still offers is the crash it was
-        // withdrawn for.
-        let text = help_text();
-        let registered: Vec<String> = command_definitions()
-            .iter()
-            .filter_map(described)
-            .map(|(name, _)| name)
-            .collect();
-        for name in RETIRED_COMMANDS {
-            assert!(
-                !registered.iter().any(|listed| listed == name),
-                "/{name} is disabled but still registered"
-            );
-            assert!(!text.contains(&format!("`/{name}`")), "/{name} is in help");
-        }
-    }
-
-    #[test]
-    fn what_is_still_offered_did_not_go_with_them() {
-        // The withdrawal is four commands, not the group they sat in. `/pause`
-        // and `/resume` are in the same help heading and are the ones people
-        // actually use.
-        let registered: Vec<String> = command_definitions()
-            .iter()
-            .filter_map(described)
-            .map(|(name, _)| name)
-            .collect();
-        for name in [
-            "play",
-            "pause",
-            "resume",
-            "skip",
-            "now-playing",
-            "queue",
-            "help",
-        ] {
-            assert!(
-                registered.iter().any(|listed| listed == name),
-                "/{name} went missing"
-            );
-        }
-    }
-
-    #[test]
-    fn help_stays_inside_what_an_embed_will_hold() {
-        assert!(bounded_embed(help_text()).chars().count() <= EMBED_DESCRIPTION_CHARS);
-        assert_eq!(
-            bounded_embed("x".repeat(EMBED_DESCRIPTION_CHARS + 100))
-                .chars()
-                .count(),
-            EMBED_DESCRIPTION_CHARS
-        );
-    }
-
-    #[test]
-    fn a_command_nobody_grouped_still_appears() {
-        // Every name in the grouping table has to be a command that exists, or
-        // the heading it sits under is describing something imaginary.
-        let registered = command_definitions()
-            .iter()
-            .filter_map(described)
-            .map(|(name, _)| name)
-            .collect::<BTreeSet<_>>();
-        for (heading, names) in HELP_GROUPS {
-            for name in names {
-                assert!(
-                    registered.contains(*name),
-                    "help groups /{name} under {heading}, but nothing registers it"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn formats_the_idle_hold_in_whole_minutes() {
         assert_eq!(format_hold(Duration::from_secs(900)), "15 minutes");
         assert_eq!(format_hold(Duration::from_secs(60)), "1 minute");
         assert_eq!(format_hold(Duration::from_secs(30)), "under a minute");
-    }
-
-    #[test]
-    fn only_the_room_facing_commands_answer_the_room() {
-        assert_eq!(
-            audience_for("play", Some("https://www.youtube.com/watch?v=id")),
-            Audience::Channel
-        );
-        // The picker has to stay private, or every search would paste five
-        // candidates into the channel and only one of them gets played.
-        assert_eq!(
-            audience_for("play", Some("artist and track")),
-            Audience::Requester
-        );
-        assert_eq!(audience_for("skip", None), Audience::Channel);
-        assert_eq!(audience_for("stop", None), Audience::Channel);
-        assert_eq!(audience_for("shuffle", None), Audience::Channel);
-        assert_eq!(audience_for("pause", None), Audience::Channel);
-        assert_eq!(audience_for("resume", None), Audience::Channel);
-        // Setting the level changes what everyone hears; asking what it is only
-        // answers the person who asked.
-        assert_eq!(audience_for("volume", Some("30")), Audience::Channel);
-        assert_eq!(audience_for("volume", None), Audience::Requester);
-        assert_eq!(audience_for("queue", None), Audience::Requester);
-        assert_eq!(audience_for("now-playing", None), Audience::Requester);
     }
 
     #[test]
