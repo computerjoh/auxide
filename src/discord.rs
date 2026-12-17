@@ -44,8 +44,8 @@ use crate::{
     config::{Config, GuildConfig, MAX_VOLUME_PERCENT},
     observability::{ObservabilityServer, ObservabilityState, start_observability},
     player::{
-        GuildPlayerHandle, Hold, PlaybackDirective, PlayerSnapshot, PlayerTransition, QueueItem,
-        Release, RepeatMode, ShuffleChange, SkipVerdict, spawn_guild_player,
+        GuildPlayerHandle, Hold, PlaybackDirective, PlaybackId, PlayerSnapshot, PlayerTransition,
+        QueueItem, Release, RepeatMode, ShuffleChange, SkipVerdict, spawn_guild_player,
     },
     source::{Playlist, SourceResolver, TrackMetadata, YouTubeResolver},
     suggest::Suggestions,
@@ -2504,6 +2504,7 @@ async fn playback_worker(
                         &observability,
                         &cancellation,
                         item,
+                        transition.playback_id,
                         volume,
                         transition.start_is_answered,
                     )
@@ -2546,8 +2547,35 @@ async fn report_failures(
             }) => {
                 give_up_the_channel(guild_id, player, announcer, channel_id, origin, &error).await;
             }
-            Some(WorkerFailure::Track(item, error)) => {
-                fail_track(guild_id, player, announcer, &item, &error).await;
+            Some(WorkerFailure::Track(item, playback_id, error)) => {
+                fail_track(guild_id, player, announcer, &item, playback_id, &error).await;
+            }
+            Some(WorkerFailure::Preparation(item, playback_id, error, unavailable)) => {
+                let Ok(transition) = player.preparation_failed(playback_id, unavailable).await
+                else {
+                    continue;
+                };
+                let message = match transition.directive {
+                    PlaybackDirective::None => continue,
+                    PlaybackDirective::Disconnect => format!(
+                        "I couldn't prepare audio, so I left and kept the queue for {}. Use `/join` to retry. {}",
+                        announcer.idle_hold(),
+                        single_line(&error, 200)
+                    ),
+                    _ => format!(
+                        "Skipping **{}** — {}.",
+                        single_line(&item.track.title, 150),
+                        single_line(&error, 200)
+                    ),
+                };
+                tracing::warn!(guild_id, %error, "audio preparation failed");
+                announcer
+                    .announce(
+                        guild_id,
+                        Some(item.response_channel_id),
+                        Announcement::text(message),
+                    )
+                    .await;
             }
             None => {}
         }
@@ -2605,7 +2633,8 @@ enum WorkerFailure {
         origin: Option<u64>,
         error: String,
     },
-    Track(Box<QueueItem>, String),
+    Track(Box<QueueItem>, PlaybackId, String),
+    Preparation(Box<QueueItem>, PlaybackId, String, bool),
 }
 
 enum StartTrackOutcome {
@@ -2626,6 +2655,7 @@ async fn start_track(
     observability: &ObservabilityState,
     cancellation: &CancellationToken,
     item: QueueItem,
+    playback_id: PlaybackId,
     volume: f32,
     // Whether the command that queued this track is already naming it.
     start_is_answered: bool,
@@ -2658,8 +2688,8 @@ async fn start_track(
                 match result {
                     Ok(input) => ready = Some(input),
                     Err(error) => {
-                        return StartTrackOutcome::Failed(WorkerFailure::Track(
-                            Box::new(item.clone()), error.to_string(),
+                        return StartTrackOutcome::Failed(WorkerFailure::Preparation(
+                            Box::new(item.clone()), playback_id, error.to_string(), matches!(error, VoiceError::SourceUnavailable(_)),
                         ));
                     }
                 }
@@ -2667,7 +2697,7 @@ async fn start_track(
         }
     };
     let (current, channel_id) = player.playback_target();
-    if current != Some(item.queue_id) {
+    if current != Some(playback_id) {
         tracing::debug!(guild_id, queue_id = %item.queue_id, "discarding stale prepared source");
         return StartTrackOutcome::Stale;
     }
@@ -2676,6 +2706,7 @@ async fn start_track(
     };
 
     let ended = Arc::new(RuntimeTrackFinished {
+        playback_id,
         player: player.clone(),
         guild_id,
         item: item.clone(),
@@ -2696,6 +2727,7 @@ async fn start_track(
         }
         return StartTrackOutcome::Failed(WorkerFailure::Track(
             Box::new(item.clone()),
+            playback_id,
             error.to_string(),
         ));
     }
@@ -2734,9 +2766,10 @@ async fn fail_track(
     player: &GuildPlayerHandle,
     announcer: &Announcer,
     item: &QueueItem,
+    playback_id: PlaybackId,
     error: &str,
 ) {
-    let Ok(transition) = player.track_failed(item.queue_id).await else {
+    let Ok(transition) = player.track_failed(playback_id).await else {
         return;
     };
     if matches!(transition.directive, PlaybackDirective::None) {
@@ -2760,6 +2793,7 @@ async fn fail_track(
 }
 
 struct RuntimeTrackFinished {
+    playback_id: PlaybackId,
     player: GuildPlayerHandle,
     guild_id: u64,
     item: QueueItem,
@@ -2775,10 +2809,11 @@ impl TrackEnded for RuntimeTrackFinished {
                 &self.player,
                 &self.announcer,
                 &self.item,
+                self.playback_id,
                 &error,
             )
             .await;
-        } else if let Err(error) = self.player.track_finished(self.item.queue_id).await {
+        } else if let Err(error) = self.player.track_finished(self.playback_id).await {
             tracing::debug!(%error, guild_id = self.guild_id, queue_id = %self.item.queue_id, "track completion arrived after shutdown");
         }
     }
@@ -3228,6 +3263,53 @@ idle_timeout_seconds = 900
     }
 
     #[tokio::test]
+    async fn repeated_preparation_failures_park_the_queue_until_manual_retry() {
+        let session = Session::start(Duration::from_secs(900)).await;
+        let tracks: Vec<_> = (1..=6).map(item).collect();
+        for track in &tracks {
+            session.voice.refuse(&track.track.source_id);
+        }
+        session
+            .player
+            .enqueue_all(tracks.clone(), VOICE_CHANNEL)
+            .await
+            .unwrap();
+        time::timeout(Duration::from_secs(2), session.voice.settle(3))
+            .await
+            .unwrap();
+        assert_eq!(
+            session.voice.actions(),
+            [
+                VoiceAction::Stopped,
+                VoiceAction::Stopped,
+                VoiceAction::Left
+            ]
+        );
+        let snapshot = session.player.snapshot().await.unwrap();
+        assert_eq!(snapshot.voice_channel_id, None);
+        assert_eq!(snapshot.current, Some(item(1)));
+        assert_eq!(snapshot.pending, tracks[1..]);
+        assert_eq!(
+            session.player.history().await.unwrap(),
+            Vec::<QueueItem>::new()
+        );
+        session.discord.settle(2).await.unwrap();
+        assert!(
+            session.discord.requests().last().unwrap().body["content"]
+                .as_str()
+                .unwrap()
+                .contains("/join")
+        );
+        session.voice.recover();
+        session.player.join(VOICE_CHANNEL).await.unwrap();
+        time::timeout(Duration::from_secs(2), session.voice.settle(5))
+            .await
+            .unwrap();
+        assert_eq!(session.voice.actions().last(), Some(&played(1, 50)));
+        session.finish().await;
+    }
+
+    #[tokio::test]
     async fn controls_during_preparation_apply_to_the_track_being_started() {
         let (player, mut transitions, _actor) =
             spawn_guild_player(GUILD, 10, 8, 1, Duration::from_secs(60), 50);
@@ -3252,6 +3334,7 @@ idle_timeout_seconds = 900
             &metrics,
             &cancellation,
             queued,
+            player.playback_target().0.unwrap(),
             0.5,
             true,
         );
@@ -3395,6 +3478,36 @@ idle_timeout_seconds = 900
             assert_eq!(session.discord.requests().len(), requests.len());
             session.finish().await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_restarted_track_ignores_callbacks_from_before_leaving() {
+        let session = Session::start(Duration::from_secs(900)).await;
+        let player = &session.player;
+        player
+            .enqueue_all(vec![item(1), item(2)], VOICE_CHANNEL)
+            .await
+            .unwrap();
+        session.voice.settle(2).await;
+        let old = session.voice.completion().unwrap();
+        player.park().await.unwrap();
+        session.voice.settle(3).await;
+        player.join(VOICE_CHANNEL).await.unwrap();
+        session.voice.settle(5).await;
+        let current = session.voice.completion().unwrap();
+        let vote = player.vote_skip(100, 3).await.unwrap();
+        old.ended(Ok(())).await;
+        old.ended(Err("old error".into())).await;
+        assert_eq!(player.snapshot().await.unwrap().current, Some(item(1)));
+        assert_eq!(player.history().await.unwrap(), []);
+        assert_eq!(player.vote_skip(100, 3).await.unwrap(), vote);
+        assert!(session.discord.requests().is_empty());
+        current.ended(Ok(())).await;
+        current.ended(Ok(())).await;
+        session.voice.settle(7).await;
+        assert_eq!(player.snapshot().await.unwrap().current, Some(item(2)));
+        assert_eq!(player.history().await.unwrap(), [item(1)]);
+        session.finish().await;
     }
 
     #[tokio::test]
