@@ -102,7 +102,9 @@ impl Suggestions {
         let resolver = Arc::clone(&self.resolver);
         let searched = Arc::clone(&self.searched);
         tokio::spawn(async move {
-            let found = resolver.search(&key).await;
+            let Some(found) = resolver.suggest(&key).await else {
+                return;
+            };
             drop(permit);
             match found {
                 Ok(tracks) => {
