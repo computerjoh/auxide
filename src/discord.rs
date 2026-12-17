@@ -3562,6 +3562,45 @@ idle_timeout_seconds = 900
     }
 
     #[tokio::test]
+    async fn timeout_notices_follow_the_last_session_and_distinguish_parked_queues() {
+        let session = Session::start(Duration::from_millis(100)).await;
+        for (index, hold) in [Some(Hold::Requested), Some(Hold::Abandoned), None]
+            .into_iter()
+            .enumerate()
+        {
+            let mut track = item(1);
+            let channel = 90 + index as u64;
+            track.response_channel_id = channel;
+            session.player.enqueue(track, VOICE_CHANNEL).await.unwrap();
+            if let Some(reason) = hold {
+                session.player.hold(reason).await.unwrap();
+            } else {
+                session.player.park().await.unwrap();
+            }
+            time::timeout(Duration::from_secs(3), session.discord.settle(index + 1))
+                .await
+                .unwrap()
+                .unwrap();
+            let requests = session.discord.requests();
+            let notice = &requests[index];
+            assert!(
+                notice
+                    .path
+                    .ends_with(&format!("/channels/{channel}/messages"))
+            );
+            let content = notice.body["content"].as_str().unwrap();
+            assert!(content.contains("15 minutes"));
+            assert_eq!(content.contains("left the voice channel"), hold.is_some());
+            assert_eq!(content.contains("expired"), hold.is_none());
+            assert_eq!(
+                session.player.snapshot().await.unwrap().text_channel_id,
+                None
+            );
+        }
+        session.finish().await;
+    }
+
+    #[tokio::test]
     async fn an_expired_idle_hold_gives_up_the_channel() {
         let session = Session::start(Duration::from_millis(80)).await;
         session
