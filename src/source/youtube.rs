@@ -49,7 +49,7 @@ fn extractor_args(config: &YouTubeConfig) -> impl Iterator<Item = String> + '_ {
 /// `automatic_captions` was 496 KB and `formats` 86 KB; the eleven fields below
 /// came to 1.7 KB. Five search results therefore ran past the configured output
 /// bound and failed the whole query before it could be parsed.
-const ENTRY_TEMPLATE: &str = "%(.{id,title,duration,channel,uploader,thumbnail,is_live,live_status,url,protocol,http_headers,playlist_title,playlist_count})j";
+const ENTRY_TEMPLATE: &str = "%(.{id,title,duration,channel,uploader,thumbnail,is_live,live_status,url,protocol,format_id,http_headers,playlist_title,playlist_count})j";
 
 /// List identifiers Auxide refuses to expand.
 ///
@@ -398,6 +398,7 @@ impl SourceResolver for YouTubeResolver {
             stream_url,
             headers: entry.http_headers.clone().unwrap_or_default(),
             protocol: entry.protocol.clone(),
+            format_id: entry.format_id.clone(),
         })
     }
 }
@@ -438,6 +439,7 @@ struct YtDlpEntry {
     live_status: Option<String>,
     url: Option<String>,
     protocol: Option<String>,
+    format_id: Option<String>,
     http_headers: Option<BTreeMap<String, String>>,
     playlist_title: Option<String>,
     playlist_count: Option<u32>,
