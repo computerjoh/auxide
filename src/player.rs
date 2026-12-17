@@ -123,8 +123,13 @@ pub enum PlaybackDirective {
     IdleExpired,
 }
 
+/// Identifies one start of a queued track, including repeats and rejoins.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PlaybackId(Uuid);
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PlayerTransition {
+    pub playback_id: PlaybackId,
     pub directive: PlaybackDirective,
     pub snapshot: PlayerSnapshot,
     /// Whether the command that caused this is already reporting the result.
@@ -280,7 +285,7 @@ pub struct SkipOutcome {
 
 #[derive(Clone, Debug)]
 pub struct GuildPlayerHandle {
-    target: watch::Receiver<(Option<Uuid>, Option<u64>)>,
+    target: watch::Receiver<(Option<PlaybackId>, Option<u64>)>,
     guild_id: u64,
     commands: mpsc::Sender<PlayerCommand>,
 }
@@ -541,7 +546,7 @@ impl GuildPlayerHandle {
             .await
     }
 
-    /// Applies a completion only if it belongs to the currently playing item.
+    /// Applies a completion only if it belongs to the current playback attempt.
     ///
     /// Stale callbacks are intentionally ignored, which prevents a late completion from a
     /// skipped track from advancing the replacement track.
@@ -549,9 +554,12 @@ impl GuildPlayerHandle {
     /// # Errors
     ///
     /// Returns an error if the actor has stopped.
-    pub async fn track_finished(&self, queue_id: Uuid) -> Result<PlayerTransition, PlayerError> {
+    pub async fn track_finished(
+        &self,
+        playback_id: PlaybackId,
+    ) -> Result<PlayerTransition, PlayerError> {
         self.request(|reply| PlayerCommand::TrackFinished {
-            queue_id,
+            playback_id,
             reason: Departure::Finished,
             reply,
         })
@@ -564,9 +572,12 @@ impl GuildPlayerHandle {
     /// # Errors
     ///
     /// Returns an error if the actor has stopped.
-    pub async fn track_failed(&self, queue_id: Uuid) -> Result<PlayerTransition, PlayerError> {
+    pub async fn track_failed(
+        &self,
+        playback_id: PlaybackId,
+    ) -> Result<PlayerTransition, PlayerError> {
         self.request(|reply| PlayerCommand::TrackFinished {
-            queue_id,
+            playback_id,
             reason: Departure::Failed,
             reply,
         })
@@ -575,11 +586,11 @@ impl GuildPlayerHandle {
 
     pub(crate) async fn preparation_failed(
         &self,
-        queue_id: Uuid,
+        playback_id: PlaybackId,
         unavailable: bool,
     ) -> Result<PlayerTransition, PlayerError> {
         self.request(|reply| PlayerCommand::TrackFinished {
-            queue_id,
+            playback_id,
             reason: if unavailable {
                 Departure::SourceUnavailable
             } else {
@@ -600,7 +611,7 @@ impl GuildPlayerHandle {
             .await
     }
 
-    pub(crate) fn playback_target(&self) -> (Option<Uuid>, Option<u64>) {
+    pub(crate) fn playback_target(&self) -> (Option<PlaybackId>, Option<u64>) {
         *self.target.borrow()
     }
 
@@ -660,6 +671,7 @@ pub fn spawn_guild_player(
     let actor = GuildPlayer {
         target,
         max_tracks,
+        playback_id: PlaybackId::default(),
         current: None,
         failed_predecessor: None,
         pending: VecDeque::new(),
@@ -763,7 +775,7 @@ enum PlayerCommand {
         reply: oneshot::Sender<PlayerSnapshot>,
     },
     TrackFinished {
-        queue_id: Uuid,
+        playback_id: PlaybackId,
         reason: Departure,
         reply: oneshot::Sender<PlayerTransition>,
     },
@@ -779,8 +791,9 @@ enum PlayerCommand {
 
 #[derive(Debug)]
 struct GuildPlayer {
-    target: watch::Sender<(Option<Uuid>, Option<u64>)>,
+    target: watch::Sender<(Option<PlaybackId>, Option<u64>)>,
     max_tracks: usize,
+    playback_id: PlaybackId,
     current: Option<QueueItem>,
     /// Retain one failed item while trying its successor. A second failed
     /// preparation is grounds to park the queue and offer a manual retry.
@@ -987,11 +1000,11 @@ impl GuildPlayer {
                 let _ = reply.send(self.snapshot());
             }
             PlayerCommand::TrackFinished {
-                queue_id,
+                playback_id,
                 reason,
                 reply,
             } => {
-                let transition = self.track_finished(queue_id, reason);
+                let transition = self.track_finished(playback_id, reason);
                 self.emit(transition.clone()).await;
                 let _ = reply.send(transition);
             }
@@ -1019,7 +1032,7 @@ impl GuildPlayer {
 
     fn publish_target(&self) {
         let current = (
-            self.current.as_ref().map(|item| item.queue_id),
+            self.current.as_ref().map(|_| self.playback_id),
             self.voice_channel_id,
         );
         self.target.send_if_modified(|previous| {
@@ -1073,6 +1086,7 @@ impl GuildPlayer {
             // hold running.
             self.idle_deadline = None;
             self.voice_channel_id = Some(voice_channel_id);
+            self.playback_id = PlaybackId(Uuid::new_v4());
             self.current = Some(item.clone());
             Ok(self.answered(PlaybackDirective::Play(item)))
         } else {
@@ -1341,6 +1355,7 @@ impl GuildPlayer {
     /// is the one way what is playing changes without going through `advance`
     /// or `clear`, which is why it has to say so itself.
     fn resume_held(&mut self, voice_channel_id: u64, current: QueueItem) -> PlayerTransition {
+        self.playback_id = PlaybackId(Uuid::new_v4());
         self.voice_channel_id = Some(voice_channel_id);
         self.hold = None;
         self.idle_deadline = None;
@@ -1361,9 +1376,10 @@ impl GuildPlayer {
         Ok(self.transition(PlaybackDirective::SetVolume))
     }
 
-    fn track_finished(&mut self, queue_id: Uuid, reason: Departure) -> PlayerTransition {
+    fn track_finished(&mut self, playback_id: PlaybackId, reason: Departure) -> PlayerTransition {
         if self.voice_channel_id.is_none()
-            || self.current.as_ref().map(|item| item.queue_id) != Some(queue_id)
+            || self.current.is_none()
+            || self.playback_id != playback_id
         {
             return self.transition(PlaybackDirective::None);
         }
@@ -1396,6 +1412,7 @@ impl GuildPlayer {
     ///
     /// `left` is the track being moved off, which a repeat mode may put back.
     fn advance(&mut self, left: Option<QueueItem>, reason: Departure) -> Option<QueueItem> {
+        self.playback_id = PlaybackId(Uuid::new_v4());
         // A hold, and the votes to cut a track short, both belong to the track
         // they were placed on rather than to the session.
         self.hold = None;
@@ -1485,6 +1502,7 @@ impl GuildPlayer {
         PlayerTransition {
             directive,
             snapshot: self.snapshot(),
+            playback_id: self.playback_id,
             start_is_answered: false,
         }
     }
@@ -1558,6 +1576,10 @@ mod tests {
 
     use super::*;
 
+    fn playing(player: &GuildPlayerHandle) -> PlaybackId {
+        player.playback_target().0.unwrap()
+    }
+
     fn item(id: u128) -> QueueItem {
         QueueItem {
             queue_id: Uuid::from_u128(id),
@@ -1582,10 +1604,11 @@ mod tests {
             .enqueue_all(vec![item(1), item(2)], 10)
             .await
             .unwrap();
+        let initial = player.playback_target();
         let control = player.clone();
         let skip = tokio::spawn(async move { control.skip().await.unwrap() });
         time::timeout(Duration::from_secs(2), async {
-            while player.playback_target() != (Some(item(2).queue_id), Some(10)) {
+            while player.playback_target() == initial {
                 tokio::task::yield_now().await;
             }
         })
@@ -1615,7 +1638,7 @@ mod tests {
             2
         );
 
-        let transition = player.track_finished(first.queue_id).await.unwrap();
+        let transition = player.track_finished(playing(&player)).await.unwrap();
         assert_eq!(
             transition.directive,
             PlaybackDirective::Play(second.clone())
@@ -1806,7 +1829,7 @@ mod tests {
 
         // The track it was cast against is gone, so the vote goes with it —
         // otherwise a track could arrive already part-way to being skipped.
-        player.track_finished(item(1).queue_id).await.unwrap();
+        player.track_finished(playing(&player)).await.unwrap();
         assert_eq!(
             player.vote_skip(200, 3).await.unwrap(),
             SkipVerdict::Pending { have: 1, needed: 3 }
@@ -1882,7 +1905,7 @@ mod tests {
 
         for id in 1..=(HISTORY_LENGTH as u128 + 5) {
             player.enqueue(item(id), 10).await.unwrap();
-            player.track_finished(item(id).queue_id).await.unwrap();
+            player.track_finished(playing(&player)).await.unwrap();
         }
 
         let history = player.history().await.unwrap();
@@ -1904,7 +1927,7 @@ mod tests {
         player.set_repeat(RepeatMode::Single).await.unwrap();
 
         for _ in 0..4 {
-            player.track_finished(item(1).queue_id).await.unwrap();
+            player.track_finished(playing(&player)).await.unwrap();
         }
         // Otherwise repeating one track would fill the whole history with it.
         assert_eq!(player.history().await.unwrap(), vec![item(1)]);
@@ -2168,7 +2191,7 @@ mod tests {
             spawn_guild_player(7, 5, 8, 1, Duration::from_secs(30), 50);
         let heard = item(1);
         player.enqueue(heard.clone(), 10).await.unwrap();
-        player.track_finished(heard.queue_id).await.unwrap();
+        player.track_finished(playing(&player)).await.unwrap();
         assert_eq!(player.history().await.unwrap().len(), 1);
 
         // `/stop` ends the session and clears the queue. It does not erase what
@@ -2208,7 +2231,7 @@ mod tests {
         // thing that will.
         let queued = player.enqueue(item(2), 10).await.unwrap();
         assert_eq!(queued.directive, PlaybackDirective::None);
-        let advanced = player.track_finished(first.queue_id).await.unwrap();
+        let advanced = player.track_finished(playing(&player)).await.unwrap();
         assert!(matches!(advanced.directive, PlaybackDirective::Play(_)));
         assert!(
             !advanced.start_is_answered,
@@ -2249,7 +2272,11 @@ mod tests {
         // time nobody ran a command and is waiting to be told. Had this been
         // recorded against the track rather than against the transition, a
         // repeating queue would have gone silent after its first play.
-        let again = player.track_finished(only.queue_id).await.unwrap();
+        let again = player.track_finished(started.playback_id).await.unwrap();
+        assert_ne!(again.playback_id, started.playback_id);
+        let stale = player.track_failed(started.playback_id).await.unwrap();
+        assert_eq!(stale.directive, PlaybackDirective::None);
+        assert_eq!(stale.playback_id, again.playback_id);
         assert!(matches!(again.directive, PlaybackDirective::Play(_)));
         assert!(
             !again.start_is_answered,
@@ -2327,13 +2354,14 @@ mod tests {
         player.enqueue(first.clone(), 10).await.unwrap();
         player.enqueue(second.clone(), 10).await.unwrap();
 
+        let previous = playing(&player);
         let skipped = player.skip().await.unwrap();
         assert_eq!(skipped.skipped, Some(first.clone()));
         assert_eq!(
             skipped.transition.directive,
             PlaybackDirective::Replace(second.clone())
         );
-        let stale = player.track_finished(first.queue_id).await.unwrap();
+        let stale = player.track_finished(previous).await.unwrap();
         assert_eq!(stale.directive, PlaybackDirective::None);
         assert_eq!(stale.snapshot.current, Some(second));
 
@@ -2378,7 +2406,7 @@ mod tests {
         player.enqueue(item(2), 10).await.unwrap();
         player.set_repeat(RepeatMode::Single).await.unwrap();
 
-        let replayed = player.track_finished(item(1).queue_id).await.unwrap();
+        let replayed = player.track_finished(playing(&player)).await.unwrap();
         assert_eq!(replayed.directive, PlaybackDirective::Play(item(1)));
         assert_eq!(replayed.snapshot.pending.len(), 1);
 
@@ -2403,9 +2431,9 @@ mod tests {
         transitions.recv().await.unwrap();
         player.set_repeat(RepeatMode::All).await.unwrap();
 
-        let second = player.track_finished(item(1).queue_id).await.unwrap();
+        let second = player.track_finished(playing(&player)).await.unwrap();
         assert_eq!(second.directive, PlaybackDirective::Play(item(2)));
-        let first_again = player.track_finished(item(2).queue_id).await.unwrap();
+        let first_again = player.track_finished(playing(&player)).await.unwrap();
         assert_eq!(first_again.directive, PlaybackDirective::Play(item(1)));
         assert_eq!(first_again.snapshot.len(), 2);
 
@@ -2438,7 +2466,7 @@ mod tests {
         // the next track is picked, so anything queued later is still shuffled.
         let mut seen = Vec::new();
         for _ in 0..4 {
-            let ending = player.snapshot().await.unwrap().current.unwrap().queue_id;
+            let ending = playing(&player);
             let next = player.track_finished(ending).await.unwrap();
             seen.push(next.snapshot.current.unwrap().queue_id);
         }
@@ -2503,7 +2531,7 @@ mod tests {
             PlaybackDirective::Play(_)
         ));
 
-        let completed = player.track_finished(first.queue_id).await.unwrap();
+        let completed = player.track_finished(playing(&player)).await.unwrap();
         assert_eq!(completed.directive, PlaybackDirective::Stop);
         assert_eq!(completed.snapshot.voice_channel_id, Some(10));
         assert_eq!(transitions.recv().await.unwrap(), completed);
@@ -2526,7 +2554,7 @@ mod tests {
         let first = item(1);
         player.enqueue(first.clone(), 10).await.unwrap();
         transitions.recv().await.unwrap();
-        player.track_finished(first.queue_id).await.unwrap();
+        player.track_finished(playing(&player)).await.unwrap();
         transitions.recv().await.unwrap();
 
         // Queueing inside the idle window has to cancel the pending disconnect
@@ -2544,7 +2572,7 @@ mod tests {
             "the disconnect armed by the first track survived the second"
         );
 
-        player.track_finished(second.queue_id).await.unwrap();
+        player.track_finished(playing(&player)).await.unwrap();
         assert_eq!(
             transitions.recv().await.unwrap().directive,
             PlaybackDirective::Stop
@@ -2722,7 +2750,7 @@ mod tests {
         let current = item(1);
         player.enqueue(current.clone(), 10).await.unwrap();
         transitions.recv().await.unwrap();
-        player.track_finished(current.queue_id).await.unwrap();
+        player.track_finished(playing(&player)).await.unwrap();
         transitions.recv().await.unwrap();
 
         let outcome = player.skip().await.unwrap();
@@ -2740,7 +2768,7 @@ mod tests {
             spawn_guild_player(7, 2, 8, 1, Duration::from_secs(30), 50);
         player.enqueue(item(1), 10).await.unwrap();
         let parked = player
-            .preparation_failed(item(1).queue_id, true)
+            .preparation_failed(playing(&player), true)
             .await
             .unwrap();
         assert_eq!(parked.directive, PlaybackDirective::Disconnect);
