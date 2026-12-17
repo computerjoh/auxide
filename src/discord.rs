@@ -928,7 +928,12 @@ impl BotRuntime {
             return;
         };
 
-        if seen.listeners > 0 {
+        let attended = !seen.listeners.is_empty();
+        let _ = session
+            .player
+            .retain_voters(seen.channel_id, seen.listeners)
+            .await;
+        if attended {
             // Somebody walked back in. This lifts only a hold the room emptying
             // put there, so a pause anybody asked for survives being alone.
             match session.player.release(Release::OnlyAbandoned).await {
@@ -1714,8 +1719,19 @@ impl BotRuntime {
             }));
         }
 
-        let listeners = listener_count(ctx, GuildId::new(authorization.guild_id));
-        let needed = votes_needed(listeners);
+        // Recheck the cache in case a departure event is still being handled.
+        let needed =
+            if let Some(seen) = occupied_voice_channel(ctx, GuildId::new(authorization.guild_id)) {
+                let needed = votes_needed(seen.listeners.len());
+                authorization
+                    .session
+                    .player
+                    .retain_voters(seen.channel_id, seen.listeners)
+                    .await?;
+                needed
+            } else {
+                votes_needed(1)
+            };
         match authorization
             .session
             .player
@@ -2333,17 +2349,12 @@ fn occupied_voice_channel(ctx: &Context, guild_id: GuildId) -> Option<Occupancy>
     occupancy(&occupants, bot_user_id)
 }
 
-/// Counts the people who would hear a track being cut short.
-fn listener_count(ctx: &Context, guild_id: GuildId) -> usize {
-    occupied_voice_channel(ctx, guild_id).map_or(1, |seen| seen.listeners.max(1))
-}
-
-/// Auxide's channel, and how many people are in it with it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Auxide's channel and the people listening there.
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Occupancy {
     channel_id: u64,
     /// People in it, not counting Auxide or any other bot.
-    listeners: usize,
+    listeners: BTreeSet<u64>,
 }
 
 /// Counts the people in whichever channel Auxide occupies.
@@ -2359,7 +2370,8 @@ fn occupancy(occupants: &[VoiceOccupant], bot_user_id: u64) -> Option<Occupancy>
                 && occupant.user_id != bot_user_id
                 && !occupant.is_bot
         })
-        .count();
+        .map(|occupant| occupant.user_id)
+        .collect();
     Some(Occupancy {
         channel_id,
         listeners,
@@ -3985,12 +3997,12 @@ mod tests {
             occupancy(&alone, bot),
             Some(Occupancy {
                 channel_id: 10,
-                listeners: 0
+                listeners: BTreeSet::new()
             })
         );
 
         let attended = [occupant(bot, Some(10), true), occupant(2, Some(10), false)];
-        assert_eq!(occupancy(&attended, bot).unwrap().listeners, 1);
+        assert_eq!(occupancy(&attended, bot).unwrap().listeners, [2].into());
 
         // Someone listening somewhere else in the same server is not listening
         // here, and other music bots are not an audience either.
@@ -3999,7 +4011,10 @@ mod tests {
             occupant(2, Some(11), false),
             occupant(3, Some(10), true),
         ];
-        assert_eq!(occupancy(&elsewhere, bot).unwrap().listeners, 0);
+        assert_eq!(
+            occupancy(&elsewhere, bot).unwrap().listeners,
+            BTreeSet::new()
+        );
     }
 
     #[test]
