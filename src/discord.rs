@@ -53,7 +53,7 @@ use crate::{
     observability::{ObservabilityServer, ObservabilityState, start_observability},
     player::{
         GuildPlayerHandle, Hold, PlaybackDirective, PlayerSnapshot, PlayerTransition, QueueItem,
-        Release, RepeatMode, ShuffleChange, SkipVerdict,
+        Release, RepeatMode, ShuffleChange, SkipVerdict, spawn_guild_player,
     },
     source::{Playlist, SourceResolver, TrackMetadata, YouTubeResolver},
     suggest::Suggestions,
