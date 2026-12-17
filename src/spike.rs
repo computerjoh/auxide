@@ -2,6 +2,10 @@ use crate::shutdown::shutdown_signal;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use futures_util::{
+    FutureExt as _,
+    future::{Fuse, FusedFuture as _},
+};
 use secrecy::ExposeSecret;
 use serenity::{
     Client,
@@ -22,6 +26,8 @@ use crate::{
     config::Config,
     source::{SourceResolver, YouTubeResolver},
 };
+
+type ClientTask = Fuse<JoinHandle<serenity::Result<()>>>;
 
 const GATEWAY_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const PLAYBACK_GRACE: Duration = Duration::from_secs(60);
@@ -111,7 +117,7 @@ pub async fn run_voice_spike(
         .await
         .context("failed to construct the Discord client")?;
     let shard_manager = Arc::clone(&client.shard_manager);
-    let mut client_task = tokio::spawn(async move { client.start().await });
+    let mut client_task = tokio::spawn(async move { client.start().await }).fuse();
 
     let result = run_after_gateway_ready(
         config,
@@ -128,6 +134,15 @@ pub async fn run_voice_spike(
         tracing::warn!(%error, guild_id, "failed to leave voice cleanly");
     }
     shard_manager.shutdown_all().await;
+    finish_client(client_task, result).await
+}
+
+async fn finish_client(client_task: ClientTask, result: Result<()>) -> Result<()> {
+    // Either select may already have consumed the JoinHandle and reported
+    // its result. Only a still-pending task needs the shutdown grace period.
+    if client_task.is_terminated() {
+        return result;
+    }
     match time::timeout(Duration::from_secs(5), client_task).await {
         Ok(Ok(Err(error))) if result.is_ok() => {
             return Err(error).context("Discord client stopped unexpectedly");
@@ -149,7 +164,7 @@ async fn run_after_gateway_ready(
     input: Input,
     voice: Arc<Songbird>,
     ready: oneshot::Receiver<()>,
-    client_task: &mut JoinHandle<serenity::Result<()>>,
+    client_task: &mut ClientTask,
 ) -> Result<()> {
     tokio::select! {
         ready = ready => ready.context("Discord gateway stopped before becoming ready")?,
@@ -261,5 +276,42 @@ async fn prepare_input(config: &Config, source: VoiceSpikeSource) -> Result<Inpu
                 .prepare(&metadata)
                 .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cleanup_preserves_the_error_after_either_client_exit() {
+        for stage in ["before becoming ready", "during voice playback"] {
+            let mut client: ClientTask = tokio::spawn(async { Ok(()) }).fuse();
+            (&mut client).await.unwrap().unwrap();
+            let error = time::timeout(
+                Duration::from_secs(1),
+                finish_client(client, Err(anyhow!(stage))),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(error.to_string(), stage);
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_observes_unconsumed_completion_and_cancellation() {
+        let client = tokio::spawn(async { Ok(()) }).fuse();
+        finish_client(client, Ok(())).await.unwrap();
+
+        let client = tokio::spawn(std::future::pending::<serenity::Result<()>>());
+        client.abort();
+        let error = finish_client(client.fuse(), Ok(())).await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<tokio::task::JoinError>()
+                .unwrap()
+                .is_cancelled()
+        );
     }
 }
