@@ -26,6 +26,16 @@ pub struct ResolvedAudio {
     pub stream_url: Url,
     pub headers: BTreeMap<String, String>,
     pub protocol: Option<String>,
+    /// Stable source format identifier, independent of the signed media URL.
+    pub format_id: Option<String>,
+}
+
+impl ResolvedAudio {
+    pub(crate) fn byte_format(&self) -> Option<&str> {
+        self.format_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty() && self.protocol.as_deref() == Some("https"))
+    }
 }
 
 /// A list of tracks a single URL turned out to name.

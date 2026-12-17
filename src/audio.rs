@@ -193,6 +193,7 @@ impl AudioPipeline {
                 client: self.http.clone(),
                 resolver: Arc::clone(&self.resolver),
                 track: track.clone(),
+                format_id: audio.byte_format().map(str::to_owned),
                 url: audio.stream_url.to_string(),
                 headers,
                 cancellation: cancellation.clone(),
@@ -275,6 +276,7 @@ impl AudioPipeline {
             client: self.http.clone(),
             resolver: Arc::clone(&self.resolver),
             track: track.clone(),
+            format_id: audio.byte_format().map(str::to_owned),
             url: audio.stream_url.to_string(),
             headers,
             cancellation: CancellationToken::new(),
@@ -400,6 +402,7 @@ struct ChunkedHttpRequest {
     client: HttpClient,
     resolver: Arc<dyn SourceResolver>,
     track: TrackMetadata,
+    format_id: Option<String>,
     url: String,
     headers: HeaderMap,
     cancellation: CancellationToken,
@@ -820,7 +823,20 @@ impl ChunkedHttpStream {
             return Err(AudioStreamError::Fail(message));
         }
 
+        // Offsets belong to one encoding of the video. Even the same video
+        // can resolve to a different container, bitrate, or HLS playlist.
+        let format = audio.byte_format();
+        if !matches!(audio.protocol.as_deref(), None | Some("https"))
+            || (offset != 0 && (format.is_none() || format != self.request.format_id.as_deref()))
+        {
+            return Err(AudioStreamError::Fail(
+                "cannot resume audio at a byte offset after a format change or missing format ID"
+                    .into(),
+            ));
+        }
+
         let mut request = self.request.clone();
+        request.format_id = format.map(str::to_owned);
         request.url = audio.stream_url.to_string();
         request.headers = convert_headers(&audio.headers)
             .map_err(|error| AudioStreamError::Fail(error.into()))?;
@@ -983,6 +999,7 @@ mod tests {
                 stream_url: self.url.clone(),
                 headers: BTreeMap::new(),
                 protocol: Some("https".to_owned()),
+                format_id: Some("251".to_owned()),
             })
         }
         fn accepts(&self, _url: &Url) -> Result<(), SourceError> {
@@ -1041,9 +1058,38 @@ mod tests {
                 thumbnail_url: None,
             },
             url: url.to_owned(),
+            format_id: Some("251".to_owned()),
             headers: HeaderMap::new(),
             cancellation: CancellationToken::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn refreshed_urls_only_resume_a_matching_format() {
+        let body = media(4096);
+        let origin = origin(Arc::clone(&body), vec![Reply::Full]).await;
+        let mut same = request("https://expired.example.test/media");
+        same.resolver = Arc::new(StaticResolver {
+            url: Url::parse(&origin.url).unwrap(),
+        });
+        let mut changed = same.clone();
+        changed.format_id = Some("140".into());
+        let mut unknown = same.clone();
+        unknown.format_id = None;
+        let mut same = same.open(0);
+        let mut changed = changed.open(0);
+        let mut unknown = unknown.open(0);
+        let (resumed, changed, unknown) = tokio::join!(
+            same.try_resume(1024),
+            changed.try_resume(1024),
+            unknown.try_resume(1024)
+        );
+        assert!(matches!(changed, Err(AudioStreamError::Fail(_))));
+        assert!(matches!(unknown, Err(AudioStreamError::Fail(_))));
+        let mut bytes = Vec::new();
+        resumed.unwrap().read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, body[1024..]);
+        assert_eq!(origin.ranges.lock().unwrap().len(), 1);
     }
 
     /// Bytes a repeat or a misordered chunk cannot hide in.
