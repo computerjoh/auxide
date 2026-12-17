@@ -2508,6 +2508,33 @@ async fn report_failures(
             Some(WorkerFailure::Track(item, error)) => {
                 fail_track(guild_id, player, announcer, &item, &error).await;
             }
+            Some(WorkerFailure::Preparation(item, error, unavailable)) => {
+                let Ok(transition) = player.preparation_failed(item.queue_id, unavailable).await
+                else {
+                    continue;
+                };
+                let message = match transition.directive {
+                    PlaybackDirective::None => continue,
+                    PlaybackDirective::Disconnect => format!(
+                        "I couldn't prepare audio, so I left and kept the queue for {}. Use `/join` to retry. {}",
+                        announcer.idle_hold(),
+                        single_line(&error, 200)
+                    ),
+                    _ => format!(
+                        "Skipping **{}** — {}.",
+                        single_line(&item.track.title, 150),
+                        single_line(&error, 200)
+                    ),
+                };
+                tracing::warn!(guild_id, %error, "audio preparation failed");
+                announcer
+                    .announce(
+                        guild_id,
+                        Some(item.response_channel_id),
+                        Announcement::text(message),
+                    )
+                    .await;
+            }
             None => {}
         }
     }
@@ -2565,6 +2592,7 @@ enum WorkerFailure {
         error: String,
     },
     Track(Box<QueueItem>, String),
+    Preparation(Box<QueueItem>, String, bool),
 }
 
 enum StartTrackOutcome {
@@ -2617,8 +2645,8 @@ async fn start_track(
                 match result {
                     Ok(input) => ready = Some(input),
                     Err(error) => {
-                        return StartTrackOutcome::Failed(WorkerFailure::Track(
-                            Box::new(item.clone()), error.to_string(),
+                        return StartTrackOutcome::Failed(WorkerFailure::Preparation(
+                            Box::new(item.clone()), error.to_string(), matches!(error, VoiceError::SourceUnavailable(_)),
                         ));
                     }
                 }
@@ -3183,6 +3211,53 @@ idle_timeout_seconds = 900
             session.voice.actions(),
             [VoiceAction::Stopped, VoiceAction::Stopped, played(2, 50)]
         );
+        session.finish().await;
+    }
+
+    #[tokio::test]
+    async fn repeated_preparation_failures_park_the_queue_until_manual_retry() {
+        let session = Session::start(Duration::from_secs(900)).await;
+        let tracks: Vec<_> = (1..=6).map(item).collect();
+        for track in &tracks {
+            session.voice.refuse(&track.track.source_id);
+        }
+        session
+            .player
+            .enqueue_all(tracks.clone(), VOICE_CHANNEL)
+            .await
+            .unwrap();
+        time::timeout(Duration::from_secs(2), session.voice.settle(3))
+            .await
+            .unwrap();
+        assert_eq!(
+            session.voice.actions(),
+            [
+                VoiceAction::Stopped,
+                VoiceAction::Stopped,
+                VoiceAction::Left
+            ]
+        );
+        let snapshot = session.player.snapshot().await.unwrap();
+        assert_eq!(snapshot.voice_channel_id, None);
+        assert_eq!(snapshot.current, Some(item(1)));
+        assert_eq!(snapshot.pending, tracks[1..]);
+        assert_eq!(
+            session.player.history().await.unwrap(),
+            Vec::<QueueItem>::new()
+        );
+        session.discord.settle(2).await.unwrap();
+        assert!(
+            session.discord.requests().last().unwrap().body["content"]
+                .as_str()
+                .unwrap()
+                .contains("/join")
+        );
+        session.voice.recover();
+        session.player.join(VOICE_CHANNEL).await.unwrap();
+        time::timeout(Duration::from_secs(2), session.voice.settle(5))
+            .await
+            .unwrap();
+        assert_eq!(session.voice.actions().last(), Some(&played(1, 50)));
         session.finish().await;
     }
 

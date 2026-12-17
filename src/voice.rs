@@ -102,8 +102,10 @@ impl std::fmt::Debug for Prepared {
 
 #[derive(Debug, Error)]
 pub enum VoiceError {
-    /// The source could not be made playable, which is the track's fault.
-    /// Includes resolution, container parsing, and decoder initialization.
+    /// The resolver itself cannot run for any track.
+    #[error("{0}")]
+    SourceUnavailable(String),
+    /// A preparation failure that could be specific to this track.
     #[error("{0}")]
     Prepare(String),
     #[error("failed to join voice: {0}")]
@@ -264,7 +266,20 @@ impl VoiceGateway for SongbirdGateway {
             // The reason to write it anyway is that the failing direction is
             // silent: any `.context` added along here later would be thrown
             // away with nothing to notice it had been.
-            .map_err(|error| VoiceError::Prepare(format!("{error:#}")))
+            .map_err(|error| {
+                use crate::source::SourceError;
+                if matches!(
+                    error.downcast_ref::<SourceError>(),
+                    Some(
+                        SourceError::Disabled
+                            | SourceError::Process(crate::process::ProcessError::Spawn { .. })
+                    )
+                ) {
+                    VoiceError::SourceUnavailable(format!("{error:#}"))
+                } else {
+                    VoiceError::Prepare(format!("{error:#}"))
+                }
+            })
     }
 
     async fn join(&self, channel_id: u64) -> Result<(), VoiceError> {
@@ -591,6 +606,10 @@ pub mod fake {
                 .expect("fake voice state is not poisoned")
                 .unplayable
                 .push(source_id.to_owned());
+        }
+
+        pub fn recover(&self) {
+            self.state.lock().unwrap().unplayable.clear();
         }
 
         #[must_use]

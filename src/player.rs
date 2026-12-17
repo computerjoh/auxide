@@ -200,6 +200,8 @@ enum Departure {
     Finished,
     Skipped,
     Failed,
+    PreparationFailed,
+    SourceUnavailable,
 }
 
 /// What a shuffle request asks for.
@@ -571,6 +573,23 @@ impl GuildPlayerHandle {
         .await
     }
 
+    pub(crate) async fn preparation_failed(
+        &self,
+        queue_id: Uuid,
+        unavailable: bool,
+    ) -> Result<PlayerTransition, PlayerError> {
+        self.request(|reply| PlayerCommand::TrackFinished {
+            queue_id,
+            reason: if unavailable {
+                Departure::SourceUnavailable
+            } else {
+                Departure::PreparationFailed
+            },
+            reply,
+        })
+        .await
+    }
+
     /// Stops the actor after clearing its state.
     ///
     /// # Errors
@@ -642,6 +661,7 @@ pub fn spawn_guild_player(
         target,
         max_tracks,
         current: None,
+        failed_predecessor: None,
         pending: VecDeque::new(),
         voice_channel_id: None,
         text_channel_id: None,
@@ -762,6 +782,9 @@ struct GuildPlayer {
     target: watch::Sender<(Option<Uuid>, Option<u64>)>,
     max_tracks: usize,
     current: Option<QueueItem>,
+    /// Retain one failed item while trying its successor. A second failed
+    /// preparation is grounds to park the queue and offer a manual retry.
+    failed_predecessor: Option<QueueItem>,
     pending: VecDeque<QueueItem>,
     voice_channel_id: Option<u64>,
     text_channel_id: Option<u64>,
@@ -873,6 +896,7 @@ impl GuildPlayer {
             PlayerCommand::Clear { reply } => {
                 let removed = self.pending.len();
                 self.pending.clear();
+                self.failed_predecessor = None;
                 // No directive: what is playing is untouched, and the channel
                 // is kept. Only the waiting list changed.
                 let _ = reply.send(ClearOutcome {
@@ -1151,6 +1175,7 @@ impl GuildPlayer {
     /// this throws away.
     fn clear(&mut self) {
         self.current = None;
+        self.failed_predecessor = None;
         self.pending.clear();
         self.voice_channel_id = None;
         self.idle_deadline = None;
@@ -1275,6 +1300,7 @@ impl GuildPlayer {
         if self.voice_channel_id.take().is_none() {
             return Err(PlayerError::NotConnected);
         }
+        self.failed_predecessor = None;
         // Held rather than merely stopped, so coming back knows to start the
         // current track again rather than treating it as already playing.
         if self.current.is_some() {
@@ -1341,6 +1367,19 @@ impl GuildPlayer {
         {
             return self.transition(PlaybackDirective::None);
         }
+        if reason == Departure::SourceUnavailable
+            || (reason == Departure::PreparationFailed && self.failed_predecessor.is_some())
+        {
+            // A concurrent enqueue may already have filled the freed slot.
+            // Never evict an accepted request or exceed the configured bound.
+            if self.len() < self.max_tracks
+                && let Some(previous) = self.failed_predecessor.take()
+                && let Some(next) = self.current.replace(previous)
+            {
+                self.pending.push_front(next);
+            }
+            return self.park().expect("the channel was checked above");
+        }
         let finished = self.current.take();
         let directive = self
             .advance(finished, reason)
@@ -1361,7 +1400,11 @@ impl GuildPlayer {
         // they were placed on rather than to the session.
         self.hold = None;
         self.votes.clear();
-        if reason != Departure::Failed
+        self.failed_predecessor = None;
+        if reason == Departure::PreparationFailed && !self.pending.is_empty() {
+            self.failed_predecessor.clone_from(&left);
+        }
+        if matches!(reason, Departure::Finished | Departure::Skipped)
             && let Some(left) = &left
         {
             self.remember(left.clone());
@@ -2687,6 +2730,21 @@ mod tests {
         assert_eq!(outcome.transition.directive, PlaybackDirective::None);
         assert_eq!(outcome.transition.snapshot.voice_channel_id, Some(10));
 
+        player.shutdown().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unavailable_resolver_parks_even_a_single_track() {
+        let (player, _transitions, task) =
+            spawn_guild_player(7, 2, 8, 1, Duration::from_secs(30), 50);
+        player.enqueue(item(1), 10).await.unwrap();
+        let parked = player
+            .preparation_failed(item(1).queue_id, true)
+            .await
+            .unwrap();
+        assert_eq!(parked.directive, PlaybackDirective::Disconnect);
+        assert_eq!(parked.snapshot.current, Some(item(1)));
         player.shutdown().await.unwrap();
         task.await.unwrap();
     }
