@@ -25,6 +25,7 @@ pkgs.testers.runNixOSTest {
     services.auxide = {
       enable = true;
       package = serviceProbe;
+      credentialFile = "/var/lib/auxide-secrets/bot.cred";
       poTokenProvider.port = 14416;
     };
     virtualisation.memorySize = 1024;
@@ -51,17 +52,21 @@ pkgs.testers.runNixOSTest {
         )
         machine.fail("test -e /run/auxide/ready")
         machine.fail("auxide-credential status")
+        machine.fail("auxide-credential rotate")
         machine.succeed("systemctl stop auxide.service")
 
     with subtest("host-encrypted credentials reach the unprivileged service"):
         machine.succeed("printf fixture-config > /var/lib/auxide/config.toml")
         machine.succeed("chmod 600 /var/lib/auxide/config.toml")
+        machine.succeed("install -d -m 0700 /var/lib/auxide-secrets")
         machine.succeed(
             "printf fixture-token | systemd-creds encrypt --with-key=host "
-            "--name=discord-token - /var/lib/auxide/discord-token"
+            "--name=discord-token - /var/lib/auxide-secrets/bot.cred"
         )
-        machine.succeed("chmod 600 /var/lib/auxide/discord-token")
-        machine.succeed("auxide-credential status")
+        machine.succeed("chmod 600 /var/lib/auxide-secrets/bot.cred")
+        status = machine.succeed("auxide-credential status")
+        assert "root:root 600 /var/lib/auxide-secrets/bot.cred" in status, status
+        machine.fail("test -e /var/lib/auxide/discord-token")
         machine.fail("auxide-credential set")
         machine.succeed("systemctl reset-failed auxide.service; systemctl start auxide.service")
         machine.wait_for_unit("auxide.service")
@@ -71,7 +76,7 @@ pkgs.testers.runNixOSTest {
         for path in ["/run/auxide", "/var/cache/auxide"]:
             assert machine.succeed(f"stat -c '%U:%G %a' {path}").strip() == "auxide:auxide 700"
         assert machine.succeed("stat -c '%U:%G %a' /var/lib/auxide").strip() == "root:root 700"
-        machine.fail("su -s /bin/sh nobody -c 'cat /var/lib/auxide/discord-token'")
+        machine.fail("su -s /bin/sh nobody -c 'cat /var/lib/auxide-secrets/bot.cred'")
         machine.fail("su -s /bin/sh nobody -c 'auxide-credential status'")
 
     with subtest("the provider recovers independently of the bot"):
@@ -102,8 +107,8 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed("systemctl show auxide.service -p ActiveState --value").strip() == "inactive"
 
     with subtest("corrupt credentials prevent startup and can be replaced"):
-        machine.succeed("cp /var/lib/auxide/discord-token /var/lib/auxide/token-backup")
-        machine.succeed("printf invalid > /var/lib/auxide/discord-token")
+        machine.succeed("cp /var/lib/auxide-secrets/bot.cred /var/lib/auxide/token-backup")
+        machine.succeed("printf invalid > /var/lib/auxide-secrets/bot.cred")
         machine.fail("auxide-credential status")
         machine.succeed("systemctl start auxide.service")
         machine.wait_until_succeeds(
@@ -111,7 +116,7 @@ pkgs.testers.runNixOSTest {
         )
         machine.fail("test -e /run/auxide/ready")
         machine.succeed("systemctl stop auxide.service")
-        machine.succeed("mv /var/lib/auxide/token-backup /var/lib/auxide/discord-token")
+        machine.succeed("mv /var/lib/auxide/token-backup /var/lib/auxide-secrets/bot.cred")
         machine.succeed("systemctl reset-failed auxide.service; systemctl start auxide.service")
         machine.wait_for_file("/run/auxide/ready")
         machine.succeed("systemctl stop auxide.service")

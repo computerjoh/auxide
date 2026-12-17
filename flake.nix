@@ -106,6 +106,10 @@
             assert services.auxide.serviceConfig.User == "auxide";
             assert services.auxide.serviceConfig.Group == "auxide";
             assert
+              services.auxide.serviceConfig.LoadCredentialEncrypted == [
+                "discord-token:/var/lib/auxide/discord-token"
+              ];
+            assert
               providerUnit.serviceConfig.ExecStart
               == "${pkgs.lib.getExe pot-provider} --host 127.0.0.1 --port 4416";
             assert providerUnit.serviceConfig.RestartSec == "5s";
@@ -118,14 +122,20 @@
               !(builtins.elem "auxide-pot-provider.service" externalProvider.config.systemd.services.auxide.wants);
             pkgs.runCommand "auxide-nixos-module-evaluation" { } "touch $out";
 
-          credential-helper = pkgs.writeShellApplication {
-            name = "auxide-credential";
-            runtimeInputs = [
-              pkgs.coreutils
-              pkgs.systemd
-            ];
-            text = builtins.readFile ./nix/auxide-credential.sh;
-          };
+          credential-helper = pkgs.lib.makeOverridable (
+            {
+              credentialFile ? "/var/lib/auxide/discord-token",
+            }:
+            pkgs.writeShellApplication {
+              name = "auxide-credential";
+              runtimeEnv.AUXIDE_CREDENTIAL_FILE = credentialFile;
+              runtimeInputs = [
+                pkgs.coreutils
+                pkgs.systemd
+              ];
+              text = builtins.readFile ./nix/auxide-credential.sh;
+            }
+          ) { };
 
           oci-image = pkgs.dockerTools.buildLayeredImage {
             name = "ghcr.io/joshcazalas/auxide";
