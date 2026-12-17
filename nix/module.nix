@@ -127,7 +127,9 @@ in
     # the operator's PATH entirely.
     environment.systemPackages = [
       cfg.package
-      self.packages.${system}.credential-helper
+      (self.packages.${system}.credential-helper.override {
+        credentialFile = toString cfg.credentialFile;
+      })
     ];
 
     systemd.tmpfiles.rules = [

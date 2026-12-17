@@ -188,6 +188,12 @@ sudo auxide-credential set
 sudo auxide-credential status
 ```
 
+The NixOS module installs the helper with the same `services.auxide.credentialFile` path
+the service reads. Its default is `/var/lib/auxide/discord-token`. If you change it, apply the
+configuration first and move or provision the encrypted credential at the new path. Use the
+installed helper and substitute that path in the validation commands below. The standalone
+flake package uses the default path.
+
 Use `sudo auxide-credential rotate` only after deliberately resetting the token in Discord.
 Host-encrypted credentials are machine-bound; keep the application recovery process, not a copy of
 the plaintext token, as the disaster-recovery path.

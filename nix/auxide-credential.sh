@@ -2,8 +2,8 @@
 
 set -Eeuo pipefail
 
-credential_directory=/var/lib/auxide
-credential_file="${credential_directory}/discord-token"
+credential_file="${AUXIDE_CREDENTIAL_FILE:?missing packaged credential path}"
+credential_directory="$(dirname -- "${credential_file}")"
 
 usage() {
   cat >&2 <<'EOF'
@@ -50,7 +50,10 @@ set | rotate)
     exit 1
   fi
 
-  install -d -m 0700 -o root -g root "${credential_directory}"
+  # A custom parent may be shared. Preserve its existing ownership and mode.
+  if [[ ! -d "${credential_directory}" ]]; then
+    install -d -m 0700 -o root -g root -- "${credential_directory}"
+  fi
   temporary="$(mktemp --tmpdir="${credential_directory}" .discord-token.XXXXXX)"
   cleanup() {
     rm -f -- "${temporary}"
@@ -69,7 +72,7 @@ set | rotate)
     --name=discord-token \
     "${temporary}" \
     /dev/null
-  mv -- "${temporary}" "${credential_file}"
+  mv -T -- "${temporary}" "${credential_file}"
   trap - EXIT
   echo "Auxide credential ${action} completed."
   ;;
