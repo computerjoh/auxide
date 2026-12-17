@@ -424,8 +424,8 @@ enum Chunk {
     /// The origin ignored the range and answered with the whole resource, so
     /// there is nothing left to ask for.
     Whole(reqwest::Response),
-    /// The range starts past the end of the resource.
-    Exhausted,
+    /// HTTP 416, optionally with the resource length from `bytes */N`.
+    Unsatisfied(Option<u64>),
 }
 
 enum BodyState {
@@ -478,7 +478,17 @@ impl ChunkedHttpRequest {
                                     return Ok(None);
                                 }
                                 match request.chunk(*position, *total).await? {
-                                    Chunk::Exhausted => return Ok(None),
+                                    Chunk::Unsatisfied(stated) => {
+                                        // A clean end bypasses Songbird's bounded URL refresh.
+                                        // Trust an earlier length even if this response omits it.
+                                        if total.or(stated).map_or(*position == 0, |end| *position < end) {
+                                            return Err(IoError::new(
+                                                IoErrorKind::UnexpectedEof,
+                                                format!("media range refused at byte {position} before the end"),
+                                            ));
+                                        }
+                                        return Ok(None);
+                                    }
                                     Chunk::Whole(response) => {
                                         state = BodyState::Whole {
                                             response,
@@ -563,9 +573,14 @@ impl ChunkedHttpRequest {
                 .await
                 .map_err(|error| IoError::other(error.without_url()))?;
             let status = response.status();
-            // Past the end of the resource is not a failure, just the end.
             if status == StatusCode::RANGE_NOT_SATISFIABLE {
-                return Ok(Chunk::Exhausted);
+                let length = response
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.strip_prefix("bytes */"))
+                    .and_then(|length| length.parse().ok());
+                return Ok(Chunk::Unsatisfied(length));
             }
             if !status.is_success() {
                 // `PermissionDenied` marks this as the origin's answer rather
@@ -1282,6 +1297,37 @@ mod tests {
             ranges[1].0, 1024,
             "the next request must pick up where the last response stopped"
         );
+    }
+
+    #[tokio::test]
+    async fn premature_range_refusal_interrupts_the_stream() {
+        let body = media(4096);
+        let origin = origin(
+            Arc::clone(&body),
+            vec![Reply::Short(1024), Reply::Refuse(416)],
+        )
+        .await;
+        let mut played = Vec::new();
+        let error = request(&origin.url)
+            .open(0)
+            .read_to_end(&mut played)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), IoErrorKind::UnexpectedEof);
+        assert_eq!(played, body[..1024]);
+        assert_eq!(origin.ranges.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_range_refusal_without_a_length_can_end_a_nonzero_offset() {
+        let origin = origin(media(4096), vec![Reply::Refuse(416), Reply::Refuse(416)]).await;
+        let request = request(&origin.url);
+        let mut byte = [0];
+        assert_eq!(
+            request.open(0).read(&mut byte).await.unwrap_err().kind(),
+            IoErrorKind::UnexpectedEof
+        );
+        assert_eq!(request.open(1024).read(&mut byte).await.unwrap(), 0);
     }
 
     /// A refusal spends the URL in hand before it spends a resolution.
