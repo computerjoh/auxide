@@ -332,6 +332,20 @@ impl GuildPlayerHandle {
         .await?
     }
 
+    pub(crate) async fn retain_voters(
+        &self,
+        channel_id: u64,
+        listeners: BTreeSet<u64>,
+    ) -> Result<(), PlayerError> {
+        self.commands
+            .send(PlayerCommand::RetainVoters {
+                channel_id,
+                listeners,
+            })
+            .await
+            .map_err(|_| PlayerError::Stopped)
+    }
+
     /// Counts a vote to skip the current track, and skips once enough agree.
     ///
     /// `needed` comes from how many people are listening, which the actor
@@ -679,6 +693,10 @@ enum PlayerCommand {
     Skip {
         reply: oneshot::Sender<SkipOutcome>,
     },
+    RetainVoters {
+        channel_id: u64,
+        listeners: BTreeSet<u64>,
+    },
     VoteSkip {
         user_id: u64,
         needed: usize,
@@ -883,6 +901,14 @@ impl GuildPlayer {
             PlayerCommand::Remove { position, reply } => {
                 let _ = reply.send(self.remove(position));
             }
+            PlayerCommand::RetainVoters {
+                channel_id,
+                listeners,
+            } => {
+                if self.voice_channel_id == Some(channel_id) {
+                    self.votes.retain(|user| listeners.contains(user));
+                }
+            }
             PlayerCommand::VoteSkip {
                 user_id,
                 needed,
@@ -974,6 +1000,9 @@ impl GuildPlayer {
             PlayerCommand::VoiceMoved { from, to, reply } => {
                 if self.voice_channel_id == Some(from) {
                     if let Some(channel) = to {
+                        if channel != from {
+                            self.votes.clear();
+                        }
                         self.voice_channel_id = Some(channel);
                         self.publish_target();
                     } else if let Ok(transition) = self.park() {
@@ -1749,6 +1778,30 @@ mod tests {
             SkipVerdict::Skipped(_)
         ));
 
+        player.shutdown().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn votes_expire_on_departure_and_do_not_return_on_rejoin_or_move() {
+        let (player, _transitions, task) =
+            spawn_guild_player(7, 5, 8, 1, Duration::from_secs(30), 50);
+        player.enqueue(item(1), 10).await.unwrap();
+        let one = SkipVerdict::Pending { have: 1, needed: 2 };
+        assert_eq!(player.vote_skip(100, 2).await.unwrap(), one);
+        player.retain_voters(10, [42, 200].into()).await.unwrap();
+        player
+            .retain_voters(10, [42, 100, 200].into())
+            .await
+            .unwrap();
+        assert_eq!(player.vote_skip(200, 2).await.unwrap(), one);
+        player.voice_moved(10, Some(11)).await.unwrap();
+        assert_eq!(player.vote_skip(300, 2).await.unwrap(), one);
+        player.retain_voters(10, [].into()).await.unwrap();
+        assert!(matches!(
+            player.vote_skip(400, 2).await.unwrap(),
+            SkipVerdict::Skipped(_)
+        ));
         player.shutdown().await.unwrap();
         task.await.unwrap();
     }
