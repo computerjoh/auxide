@@ -388,6 +388,10 @@ mod tests {
         // The command itself caps the option, but a query this long is a
         // mistake rather than a search worth spending a process on.
         assert_eq!(normalize(&"x".repeat(201)), None);
+        assert_eq!(normalize("  音楽  "), None);
+        assert_eq!(normalize("  音楽家  ").as_deref(), Some("音楽家"));
+        assert_eq!(normalize(&"音".repeat(200)), Some("音".repeat(200)));
+        assert_eq!(normalize(&"音".repeat(201)), None);
     }
 
     #[test]

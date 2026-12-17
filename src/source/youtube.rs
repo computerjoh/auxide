@@ -329,7 +329,7 @@ impl YouTubeResolver {
         permit: SemaphorePermit<'_>,
     ) -> Result<Vec<TrackMetadata>, SourceError> {
         let query = query.trim();
-        if query.is_empty() || query.len() > 200 {
+        if query.is_empty() || query.chars().count() > 200 {
             return Err(SourceError::InvalidRequest(
                 "search query must contain between 1 and 200 characters".to_owned(),
             ));
@@ -712,6 +712,27 @@ mod tests {
             r#"{{"id": "{id}", "title": "Example", "duration": {duration}, "is_live": {live}}}"#
         ))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn search_limits_count_trimmed_unicode_characters() {
+        // Reaching the disabled resolver proves validation accepted the query
+        // without performing a network lookup.
+        let mut source = resolver(3600);
+        source.config.enabled = false;
+        for length in [1, 67, 200] {
+            let query = format!("  {}  ", "音".repeat(length));
+            assert!(matches!(
+                source.search(&query).await,
+                Err(SourceError::Disabled)
+            ));
+        }
+        for query in ["   ".to_owned(), "音".repeat(201)] {
+            assert!(matches!(
+                source.search(&query).await,
+                Err(SourceError::InvalidRequest(_))
+            ));
+        }
     }
 
     #[test]
