@@ -531,7 +531,7 @@ fn read_secret(path: &Path) -> Result<SecretString, ConfigError> {
         )));
     }
 
-    Ok(SecretString::new(value))
+    Ok(SecretString::from(value))
 }
 
 #[derive(Debug, Error)]
