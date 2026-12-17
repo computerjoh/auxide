@@ -1068,6 +1068,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_exhausted_refresh_budget_stops_before_another_lookup() {
+        // UnusedResolver panics if we reach the network recovery path again.
+        let mut stream = request("https://expired.example.test/media").open(1024);
+        stream.refreshes = MAX_URL_REFRESHES;
+        let result = time::timeout(Duration::from_secs(1), stream.try_resume(1024))
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(AudioStreamError::Unsupported)));
+    }
+
+    #[tokio::test]
     async fn refreshed_urls_only_resume_a_matching_format() {
         let body = media(4096);
         let origin = origin(Arc::clone(&body), vec![Reply::Full]).await;

@@ -2143,7 +2143,9 @@ mod tests {
             spawn_guild_player(7, 5, 8, 1, Duration::from_secs(60), 50);
         player.enqueue(item(1), 10).await.unwrap();
         transitions.recv().await.unwrap();
+        let first_attempt = playing(&player);
         player.voice_moved(10, Some(20)).await.unwrap();
+        assert_eq!(playing(&player), first_attempt);
         player.voice_moved(10, None).await.unwrap();
         assert!(matches!(
             player.enqueue(item(2), 10).await,
@@ -2154,6 +2156,18 @@ mod tests {
         let parked = player.snapshot().await.unwrap();
         assert_eq!(parked.voice_channel_id, None);
         assert_eq!(parked.len(), 2);
+
+        let restarted = player.join(20).await.unwrap();
+        assert_ne!(restarted.playback_id, first_attempt);
+        let late = player
+            .preparation_failed(first_attempt, true)
+            .await
+            .unwrap();
+        assert_eq!(late.directive, PlaybackDirective::None);
+        assert_eq!(late.snapshot, restarted.snapshot);
+        let next = player.track_finished(restarted.playback_id).await.unwrap();
+        assert_eq!(next.snapshot.current, Some(item(2)));
+        assert_eq!(player.history().await.unwrap(), [item(1)]);
     }
 
     #[tokio::test]
@@ -2886,6 +2900,29 @@ mod tests {
         assert_eq!(outcome.transition.directive, PlaybackDirective::None);
         assert_eq!(outcome.transition.snapshot.voice_channel_id, Some(10));
 
+        player.shutdown().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_outage_preserves_requests_accepted_during_recovery() {
+        let (player, _effects, task) = spawn_guild_player(7, 2, 8, 1, Duration::from_secs(30), 50);
+        player
+            .enqueue_all(vec![item(1), item(2)], 10)
+            .await
+            .unwrap();
+        player
+            .preparation_failed(playing(&player), false)
+            .await
+            .unwrap();
+        player.enqueue(item(3), 10).await.unwrap();
+        let parked = player
+            .preparation_failed(playing(&player), false)
+            .await
+            .unwrap();
+        assert_eq!(parked.directive, PlaybackDirective::Disconnect);
+        assert_eq!(parked.snapshot.current, Some(item(2)));
+        assert_eq!(parked.snapshot.pending, [item(3)]);
         player.shutdown().await.unwrap();
         task.await.unwrap();
     }
